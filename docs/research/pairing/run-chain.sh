@@ -10,15 +10,16 @@ TOPIC="$(cat topic.txt 2>/dev/null || echo 'pairing chain')"
 
 echo "step1 glm started $(date +%T)" > STATUS
 
-timeout 2400 ~/.opencode/bin/opencode run --pure -m zai-coding-plan/glm-5.4 --variant medium \
+timeout 2400 ~/.opencode/bin/opencode run -m "zai-coding-plan/glm-5.4#medium" --auto \
   "IMPORTANT: do NOT spawn subagents or delegate. Do all research yourself. $(cat q.txt)" \
   > glm.md 2> glm.err
 rc1=$?
 echo "step1 glm rc=$rc1 size=$(wc -c < glm.md) $(date +%T)" >> STATUS
 
-if [ ! -s glm.md ]; then
-  echo "step1 FAILED (empty), trying glm-5.3-flash fallback $(date +%T)" >> STATUS
-  timeout 2400 ~/.opencode/bin/opencode run --pure -m zai-coding-plan/glm-5.3-flash "$(cat q.txt)" > glm.md 2> glm.err
+# failed = empty OR an opencode help/error page instead of research
+if [ ! -s glm.md ] || head -1 glm.md | grep -q "^DESCRIPTION"; then
+  echo "step1 FAILED (empty or error page), trying glm-5.3-flash fallback $(date +%T)" >> STATUS
+  timeout 2400 ~/.opencode/bin/opencode run -m "zai-coding-plan/glm-5.3-flash" --auto "$(cat q.txt)" > glm.md 2> glm.err
   rc1=$?
   echo "step1-flash rc=$rc1 size=$(wc -c < glm.md) $(date +%T)" >> STATUS
 fi
