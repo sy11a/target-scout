@@ -4,15 +4,16 @@ Queue of specs and work items. Decision record: `docs/specs/base-evaluation.md` 
 
 ## Open
 
-- [ ] **operator pass on architecture v0** (`docs/specs/architecture.md`) — then it
-      becomes the working authority for the two specs below
-- [x] **architecture doc** — landed as v0 (2026-12-16): system shape, trust domains,
-      box lifecycle, network topology, component→construct mapping, control loop,
-      data flow, process inventory; D8 formulated
-- [ ] **module contract spec** — capability/risk manifest + fixed exit codes +
-      proxy-activity heartbeats on Osmedeus module YAML + box runner (one spec, §8)
+- [ ] **module contract spec** — next (architecture §3/§5 + missing-subsystems
+      scaffold §4); the quality-gate train (sy11a_gatekit) was inserted before it
+      by operator word and is now DONE
 - [ ] **vertical slice 1** — one synthetic target: preflight→probe→fingerprint→
-      snapshot→delta→evidence, through writer→tests→review (after the two specs)
+      snapshot→delta→evidence, through writer→tests→review (after the module
+      contract spec)
+- [x] operator pass on architecture v0 — DONE 2026-12-16 evening ("ок, все ок");
+      architecture is the working authority now
+- [x] Go toolchain on the desk — go1.27.5 user-space, both gates green (details in
+      git history, 2026-12-16)
 - [ ] v1 scope ruling — which of the 8 components are must-have first (proposal in
       base-evaluation §5 gaps list) — operator
 - [ ] box location — desk-only vs which VPS hosts lanes (proxyctl lane placement) — operator
@@ -23,12 +24,18 @@ Queue of specs and work items. Decision record: `docs/specs/base-evaluation.md` 
 - [ ] LLM gateway spec (U9) — model routing, token budgets, prompt-injection gate; heavy
       tiers must sit behind it
 - [ ] sing-box licence check (NOASSERTION) before adoption as lane transport
-- [x] Go toolchain on the desk — installed 2026-12-16 user-space: go1.27.5 at
-      `~/.local/share/go-sdk/go1.27.5`, `go`/`gofmt` symlinked into `~/.local/bin`
-      (no root needed; go.mod wants 1.26.10, satisfied). Both writer gates verified
-      green on the full upstream tree: `go build ./...` rc=0, `go vet ./...` rc=0.
-      System-wide dnf alternative for the operator: `sudo dnf install -y golang` —
-      if installed, remove the ~/.local/bin symlinks to avoid two Gos
+
+## Quality gates (wired)
+
+- sy11a_gatekit v0 (ad0ec5804f80) pinned; CI `gates` workflow green (seam vs pin +
+  all gates since pin); writer profile gate chain = go build/vet + gatekit all
+  --base origin/main; ledger rows for the three sanctioned bootstrap deviations
+  (AGENTS.md 100 / CLAUDE.md 750 / .gitignore 20); gate-set ruling lives in
+  sy11a/target-scout issue #1 (decision:do).
+
+## Merge-notes (upstream)
+
+- 2026-12-16 fork bootstrap at v5.1.4 (upstream main). No upstream merges yet.
 
 ## Merge-notes (upstream)
 
