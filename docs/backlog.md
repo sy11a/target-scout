@@ -12,8 +12,10 @@ Queue of specs and work items. Decision record: `docs/specs/base-evaluation.md` 
       contract spec)
 - [x] operator pass on architecture v0 — DONE 2026-12-16 evening ("ок, все ок");
       architecture is the working authority now
-- [x] Go toolchain on the desk — go1.27.5 user-space, both gates green (details in
-      git history, 2026-12-16)
+- [x] Go toolchain on the desk — SYSTEM-wide golang 1.27.5 via dnf (2026-12-16
+      evening, operator-installed; ~/.local/bin symlinks removed; the old
+      user-space SDK dir ~/.local/share/go-sdk left in place, harmless, operator
+      may delete). Both gates green on the full upstream tree.
 - [ ] v1 scope ruling — which of the 8 components are must-have first (proposal in
       base-evaluation §5 gaps list) — operator
 - [ ] box location — desk-only vs which VPS hosts lanes (proxyctl lane placement) — operator
