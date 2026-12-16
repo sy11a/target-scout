@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -62,6 +63,12 @@ public static class BundleReader
         if (!File.Exists(manifestPath))
         {
             report.Fatal = "manifest_missing";
+            return report;
+        }
+
+        if (!IsRegularFileNoFollow(manifestPath))
+        {
+            report.Rejects.Add(new Reject("not_regular_file", ManifestFileName));
             return report;
         }
 
@@ -361,6 +368,13 @@ public static class BundleReader
             return;
         }
 
+        if (!IsRegularFileNoFollow(artifactsDir) && IsSymlinkNoFollow(artifactsDir))
+        {
+            // A symlinked artifacts/ dir makes every entry live outside the bundle.
+            rej.Add(new Reject("not_regular_file", ArtifactsDirName));
+            return;
+        }
+
         var declared = report.DeclaredArtifactShas;
         var names = new DirectoryInfo(artifactsDir)
             .EnumerateFileSystemInfos()
@@ -371,6 +385,13 @@ public static class BundleReader
         foreach (var entry in names)
         {
             var key = ArtifactsDirName + "/" + entry.Name;
+            if (!IsRegularFileNoFollow(entry.FullName))
+            {
+                // Symlink (host-file smuggling) or special file (FIFO/device: hang, OOM).
+                rej.Add(new Reject("not_regular_file", key));
+                continue;
+            }
+
             if (entry is DirectoryInfo)
             {
                 rej.Add(new Reject("unmapped_artifact", key));
@@ -453,6 +474,12 @@ public static class BundleReader
             return;
         }
 
+        if (!IsRegularFileNoFollow(findingsPath))
+        {
+            rej.Add(new Reject("not_regular_file", FindingsFileName));
+            return;
+        }
+
         string[] lines;
         try
         {
@@ -481,7 +508,7 @@ public static class BundleReader
             var line = lines[i];
             var idx = i + 1;
             var before = rej.Count;
-            var rec = ParseRecord(line, idx, rej);
+            var rec = ParseRecord(line, idx, before, rej);
             if (rej.Count != before || rec is null)
             {
                 continue;
@@ -504,7 +531,7 @@ public static class BundleReader
         }
     }
 
-    private static FindingRecord? ParseRecord(string line, int idx, List<Reject> rej)
+    private static FindingRecord? ParseRecord(string line, int idx, int before, List<Reject> rej)
     {
         void Fail(string reason, string where) => rej.Add(new Reject(reason, where));
 
@@ -712,7 +739,10 @@ public static class BundleReader
                 }
             }
 
-            if (rej.Count > 0)
+            // Record-local check (not the shared list): earlier rejections, e.g. a
+            // manifest count mismatch, must not skip this record's own validation
+            // and swallow its rejects (spec §rejection taxonomy lists each one).
+            if (rej.Count != before)
             {
                 return null;
             }
@@ -763,5 +793,63 @@ public static class BundleReader
 
         return false;
     }
+
+    // ---- FIX-a: never open a bundle entry that is not a plain regular file ----
+    // A symlink hands the blob store a host file outside the bundle; a FIFO or
+    // device hangs the ingest or exhausts memory. lstat (no-follow) decides the
+    // entry's type before anything is opened. Linux x86-64 `struct stat` layout;
+    // non-Linux falls back to managed reparse-point detection (best effort).
+
+    private const uint SIfmt = 0xF000;
+    private const uint SIfreg = 0x8000;
+    private const uint SIflnk = 0xA000;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct LinuxStat
+    {
+        public ulong st_dev;
+        public ulong st_ino;
+        public ulong st_nlink;
+        public uint st_mode;
+        public uint st_uid;
+        public uint st_gid;
+        public uint __pad0;
+        public ulong st_rdev;
+        public long st_size;
+        public long st_blksize;
+        public long st_blocks;
+        public long st_atime;
+        public ulong st_atime_nsec;
+        public long st_mtime;
+        public ulong st_mtime_nsec;
+        public long st_ctime;
+        public ulong st_ctime_nsec;
+        public long __unused1;
+        public long __unused2;
+        public long __unused3;
+    }
+
+    [DllImport("libc", SetLastError = true, ExactSpelling = true)]
+    private static extern int lstat([MarshalAs(UnmanagedType.LPUTF8Str)] string path, ref LinuxStat buf);
+
+    private static uint ModeNoFollow(string path)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            var fi = new FileInfo(path);
+            return fi.Exists && fi.LinkTarget is null ? SIfreg : 0;
+        }
+
+        var st = default(LinuxStat);
+        return lstat(path, ref st) == 0 ? st.st_mode : 0;
+    }
+
+    /// <summary>True only if the entry is a real regular file (symlinks are not followed).</summary>
+    public static bool IsRegularFileNoFollow(string path) =>
+        (ModeNoFollow(path) & SIfmt) == SIfreg;
+
+    /// <summary>True if the entry itself is a symlink (never follows the link).</summary>
+    public static bool IsSymlinkNoFollow(string path) =>
+        (ModeNoFollow(path) & SIfmt) == SIflnk;
 }
 

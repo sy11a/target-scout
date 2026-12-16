@@ -1,9 +1,49 @@
+using System.Text;
+
 namespace TsDossier;
 
-/// <summary>One rejected record or bundle element. Printed verbatim: `reject: &lt;reason&gt; @ &lt;where&gt;`.</summary>
+/// <summary>
+/// One rejected record or bundle element. Printed as `reject: &lt;reason&gt; @ &lt;where&gt;`;
+/// bundle-derived text is control-escaped at print time only, so one reject stays
+/// one line (no forged `ingest:` lines) without touching the validated content.
+/// </summary>
 public sealed record Reject(string Reason, string Where)
 {
-    public override string ToString() => $"reject: {Reason} @ {Where}";
+    public override string ToString() => $"reject: {Escape(Reason)} @ {Escape(Where)}";
+
+    /// <summary>Replaces U+0000–U+001F and U+007F with a `\uXXXX` escape (lowercase hex).</summary>
+    public static string Escape(string s)
+    {
+        var needs = false;
+        foreach (var c in s)
+        {
+            if (c < ' ' || c == '\u007f')
+            {
+                needs = true;
+                break;
+            }
+        }
+
+        if (!needs)
+        {
+            return s;
+        }
+
+        var sb = new StringBuilder(s.Length + 16);
+        foreach (var c in s)
+        {
+            if (c < ' ' || c == '\u007f')
+            {
+                sb.Append("\\u").Append(((int)c).ToString("x4"));
+            }
+            else
+            {
+                sb.Append(c);
+            }
+        }
+
+        return sb.ToString();
+    }
 }
 
 /// <summary>The validated manifest (finding bundle header, module-contract §3).</summary>
