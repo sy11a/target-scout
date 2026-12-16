@@ -155,6 +155,14 @@ The genuinely never-needed part is the premium content and (arguably) tmux/TS gl
   amends D1's "extend, not fork" wording: we own the source and may patch in-tree, but
   the discipline holds — minimal ledgered in-tree patches
   (`docs/upstream-patches.md`), pin the v5.x line, prefer documented extension points.
+- D8: Trust domains and data boundary (derived from the hard requirements + D4 + D6;
+  formulated in `architecture.md` §2/§10, operator pass pending): four domains T0 desk
+  / T1 lane / T2 box / T3 exit with three invariants — tools run with dummy keys and
+  the T1 proxy injects real ones per allowlisted host; untrusted tools never touch a
+  database (results leave only as JSONL bundles + artifacts); untrusted tools never
+  receive identities (identity broker injects per run, browser executor only). Engine
+  DB holds operational state only. Structural law — changes only by a new
+  decision-record entry.
 
 Next: architecture doc (components → Osmedeus constructs mapping, box network topology,
 data flow to felixCore) → module contract spec → first vertical slice (one RU target,

@@ -4,8 +4,11 @@ Queue of specs and work items. Decision record: `docs/specs/base-evaluation.md` 
 
 ## Open
 
-- [ ] **architecture doc** — components → Osmedeus constructs mapping, box network
-      topology, data flow to felixCore (next after D6/D7; the "Next:" line of §7)
+- [ ] **operator pass on architecture v0** (`docs/specs/architecture.md`) — then it
+      becomes the working authority for the two specs below
+- [x] **architecture doc** — landed as v0 (2026-12-16): system shape, trust domains,
+      box lifecycle, network topology, component→construct mapping, control loop,
+      data flow, process inventory; D8 formulated
 - [ ] **module contract spec** — capability/risk manifest + fixed exit codes +
       proxy-activity heartbeats on Osmedeus module YAML + box runner (one spec, §8)
 - [ ] **vertical slice 1** — one synthetic target: preflight→probe→fingerprint→

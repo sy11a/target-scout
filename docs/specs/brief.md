@@ -10,7 +10,7 @@ hard → report. Runtime: container boxes + sealed lane network + mitmproxy chok
 Autonomy: goldfish (llm json-schema plans + YAML reflexes; agent/acp as heavy mode).
 Positioning (D6, operator 2026-12-16): **concrete instantiation of the securityLabs lab
 engine** (ADRs 0003–0009 inherited, not reinvented). See `base-evaluation.md`
-(decision record D1–D6) and `market-landscape.md`. Remaining
+(decision record D1–D8) and `market-landscape.md`. Remaining
 unverified leads: §7 of market-landscape. Next: architecture doc → vertical slice.
 
 ## Hard requirements (operator, fixed — not open for debate)

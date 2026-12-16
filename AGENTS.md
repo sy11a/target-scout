@@ -48,7 +48,9 @@ code) > upstream README.
 
 - Topic brief (what the engine IS, hard requirements, the 8 components):
   `docs/specs/brief.md`
-- Decision record D1–D7: `docs/specs/base-evaluation.md` §7 — new decisions append
+- Architecture (how the engine is built — the working authority once passed):
+  `docs/specs/architecture.md`
+- Decision record D1–D8: `docs/specs/base-evaluation.md` §7 — new decisions append
   there; `docs/adr/` opens when a spec-level decision needs its own file
 - Market/landscape evidence: `docs/specs/market-landscape.md` (unverified leads: its §7)
 - Research scaffolds: `docs/research/`
