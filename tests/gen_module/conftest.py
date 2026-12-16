@@ -1,0 +1,52 @@
+"""Shared fixtures for the gen_module test suite (stdlib + pytest only)."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+GEN_MODULE = REPO_ROOT / "tools" / "gen_module.py"
+CONTRACT = REPO_ROOT / "modules" / "httpx-probe" / "contract.yaml"
+GOLDEN = REPO_ROOT / "modules" / "httpx-probe" / "generated.module.yaml"
+
+# The only allowed example URL (fixture lane, L6; see task boundaries).
+FIXTURE_URL = "http://127.0.0.1:8099"
+
+
+def run_gen(contract_path: Path, extra_args=()):
+    """Run the generator the way CI does: isolated interpreter, own cwd."""
+    return subprocess.run(
+        [sys.executable, "-I", str(GEN_MODULE), str(contract_path), *extra_args],
+        capture_output=True,
+        text=True,
+        cwd=str(REPO_ROOT),
+        timeout=60,
+    )
+
+
+@pytest.fixture
+def good_contract_text() -> str:
+    return CONTRACT.read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def scratch_contract(tmp_path, good_contract_text):
+    """Factory: write a (mutated) contract into a scratch dir, return its path.
+
+    ``mutation`` is either a ``(old, new)`` replacement tuple applied to the
+    good contract, or a callable taking the good text and returning new text.
+    """
+    def _make(mutation) -> Path:
+        text = good_contract_text
+        if callable(mutation):
+            text = mutation(text)
+        else:
+            old, new = mutation
+            assert old in text, f"mutation target not found in contract: {old!r}"
+            text = text.replace(old, new)
+        path = tmp_path / "contract.yaml"
+        path.write_text(text, encoding="utf-8")
+        return path
+    return _make

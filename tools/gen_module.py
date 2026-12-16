@@ -1,0 +1,592 @@
+#!/usr/bin/env python3
+"""gen_module.py — TargetScout module-contract -> Osmedeus engine-wiring generator.
+
+Reads a module contract (docs/specs/module-contract.md §1 fields, verbatim
+names), validates it strictly, and deterministically emits the engine wiring
+(docs/specs/module-contract.md §2 shape) as ``generated.module.yaml`` next to
+the contract. Python 3 standard library only.
+
+Usage:
+    python3 tools/gen_module.py <path/to/contract.yaml> [--check]
+
+Behavior:
+  - schema violation (unknown key / missing required field / wrong type,
+    including risk.mode=active without the explicit ``authority: pending``
+    marker): prints ``contract: <path>: <reason>`` lines to stderr, exit 2.
+  - image digest still the PENDING marker: emits wiring with a
+    ``# TODO(L3): pin digest`` comment and exits 0 (CI fails on PENDING once
+    L3 lands).
+  - otherwise writes ``modules/<id>/generated.module.yaml`` (byte-for-byte
+    deterministic: no timestamps, fixed ordering) and exits 0.
+  - ``--check`` re-generates in memory and exits 1 if the committed file
+    differs (CI post-v0 uses this to keep the contract the only source).
+
+The contract parser accepts the constrained YAML subset the contract files
+are written in: nested block maps, block lists of scalars, inline maps/lists,
+plain/int/bool scalars, and ``#`` comments (a ``#`` only starts a comment at
+line start or after whitespace, so ``/job/out/findings.jsonl#finding.v1``
+parses as a plain scalar).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import re
+import sys
+from pathlib import Path
+
+EXIT_OK = 0
+EXIT_CONTRACT_VIOLATION = 2
+EXIT_CHECK_MISMATCH = 1
+
+PENDING_MARKER = "PENDING"
+PENDING_COMMENT = "# TODO(L3): pin digest"
+
+KEBAB_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+DIGEST_RE = re.compile(r"^[^@]+@sha256:[0-9a-f]{64}$")
+MOUNT_RE = re.compile(r"^[rw]:/.+")
+
+CANONICAL_EXIT_CODES = {
+    "0": "ok",
+    "2": "bad_input",
+    "3": "transient",
+    "4": "auth_required",
+    "5": "blocked",
+    "6": "budget",
+    "7": "crash",
+    "8": "timeout",
+}
+
+
+class ContractError(Exception):
+    """One schema violation, rendered as ``contract: <path>: <reason>``."""
+
+
+# ---------------------------------------------------------------------------
+# Minimal YAML-subset parser (block maps / block lists / inline maps+lists)
+# ---------------------------------------------------------------------------
+
+def _strip_comment(text: str) -> str:
+    out = []
+    in_quote = None
+    for i, ch in enumerate(text):
+        if in_quote:
+            out.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            out.append(ch)
+            continue
+        if ch == "#" and (i == 0 or text[i - 1] in (" ", "\t")):
+            break
+        out.append(ch)
+    return "".join(out).rstrip()
+
+
+def _parse_scalar(token: str, lineno: int, where: str):
+    token = token.strip()
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        return token[1:-1]
+    if token == "true":
+        return True
+    if token == "false":
+        return False
+    if token in ("null", "~", ""):
+        return None
+    if re.fullmatch(r"-?\d+", token):
+        return int(token)
+    if token.startswith(("=", "{", "}", "[", "]", ", ", ": ", " &", "*!", "%", "@")):
+        raise ContractError(f"line {lineno}: unsupported scalar {token!r} in {where}")
+    return token
+
+
+def _split_top_level(text: str, sep: str) -> list[str]:
+    parts, depth, in_quote, cur = [], 0, None, []
+    for ch in text:
+        if in_quote:
+            cur.append(ch)
+            if ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            cur.append(ch)
+            continue
+        if ch in ("{", "["):
+            depth += 1
+        elif ch in ("}", "]"):
+            depth -= 1
+        if ch == sep and depth == 0:
+            parts.append("".join(cur))
+            cur = []
+            continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur))
+    return parts
+
+
+def _parse_inline(text: str, lineno: int, where: str):
+    text = text.strip()
+    if text.startswith("{") and text.endswith("}"):
+        result = {}
+        for part in _split_top_level(text[1:-1], ","):
+            part = part.strip()
+            if not part:
+                continue
+            key, _, val = _split_kv(part, lineno, where)
+            result[key] = _parse_inline(val, lineno, where) if val.strip()[:1] in ("{", "[") else _parse_scalar(val, lineno, where)
+        return result
+    if text.startswith("[") and text.endswith("]"):
+        inner = text[1:-1]
+        if not inner.strip():
+            return []
+        return [_parse_scalar(p, lineno, where) for p in _split_top_level(inner, ",")]
+    return _parse_scalar(text, lineno, where)
+
+
+def _split_kv(text: str, lineno: int, where: str) -> tuple[str, str, str]:
+    m = re.match(r"(.+?):(?: |$)", text)
+    if not m:
+        raise ContractError(f"line {lineno}: expected 'key: value' in {where}, got {text!r}")
+    return m.group(1).strip(), ":", text[m.end():].strip()
+
+
+def _parse_block(lines: list[tuple[int, str]], start: int, indent: int, where: str):
+    """Parse a block at exactly ``indent``; returns (value, next_index)."""
+    # Block list? (lines carry their leading indentation — check the content)
+    if lines[start][1].lstrip().startswith("- "):
+        items = []
+        i = start
+        while i < len(lines):
+            lineno, content = lines[i]
+            cur_indent = len(content) - len(content.lstrip(" "))
+            if cur_indent < indent or not content.lstrip().startswith("- "):
+                break
+            if cur_indent != indent:
+                raise ContractError(f"line {lineno}: bad list indentation in {where}")
+            item_text = content.lstrip()[2:].strip()
+            if item_text:
+                items.append(_parse_inline(item_text, lineno, where))
+                i += 1
+            else:
+                # nested structure under the dash
+                child, i = _parse_block(lines, i + 1, indent + 2, where)
+                items.append(child)
+        return items, i
+
+    result: dict = {}
+    i = start
+    while i < len(lines):
+        lineno, content = lines[i]
+        cur_indent = len(content) - len(content.lstrip(" "))
+        if cur_indent < indent:
+            break
+        if cur_indent != indent:
+            raise ContractError(f"line {lineno}: unexpected indentation in {where}")
+        key, _, rest = _split_kv(content.strip(), lineno, where)
+        if key in result:
+            raise ContractError(f"line {lineno}: duplicate key {key!r} in {where}")
+        rest = rest.strip()
+        if rest:
+            result[key] = _parse_inline(rest, lineno, where)
+            i += 1
+        else:
+            if i + 1 < len(lines):
+                nxt_lineno, nxt = lines[i + 1]
+                nxt_indent = len(nxt) - len(nxt.lstrip(" "))
+            else:
+                nxt_indent = -1
+            if nxt_indent > indent:
+                child, i = _parse_block(lines, i + 1, nxt_indent, f"{where}.{key}")
+                result[key] = child
+            else:
+                raise ContractError(f"line {lineno}: key {key!r} in {where} has no value")
+    return result, i
+
+
+def parse_contract_yaml(text: str) -> dict:
+    lines = []
+    for idx, raw in enumerate(text.splitlines(), start=1):
+        stripped = _strip_comment(raw)
+        if not stripped.strip():
+            continue
+        if "\t" in stripped[: len(stripped) - len(stripped.lstrip())]:
+            raise ContractError(f"line {idx}: tabs are not allowed for indentation")
+        lines.append((idx, stripped))
+    if not lines:
+        raise ContractError("file is empty")
+    value, nxt = _parse_block(lines, 0, len(lines[0][1]) - len(lines[0][1].lstrip(" ")), "document")
+    if nxt != len(lines):
+        raise ContractError(f"line {lines[nxt][0]}: trailing content after document root")
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Schema validation (module-contract §1, verbatim field names)
+# ---------------------------------------------------------------------------
+
+def _require_keys(node, required, path, errs):
+    for key in required:
+        if key not in node:
+            errs.append(f"missing required field {path}.{key}")
+
+
+def _reject_unknown_keys(node, allowed, path, errs):
+    for key in node:
+        if key not in allowed:
+            errs.append(f"unknown key {path}.{key}")
+
+
+def _check_type(value, expected, path, errs):
+    ok = {
+        "string": lambda v: isinstance(v, str),
+        "int": lambda v: isinstance(v, int) and not isinstance(v, bool),
+        "bool": lambda v: isinstance(v, bool),
+        "map": lambda v: isinstance(v, dict),
+        "list[str]": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
+    }[expected]
+    if not ok(value):
+        errs.append(f"wrong type at {path}: expected {expected}, got {type(value).__name__}")
+        return False
+    return True
+
+
+def validate_contract(doc, contract_path: str) -> dict:
+    errs: list[str] = []
+
+    def err(reason):
+        errs.append(f"contract: {contract_path}: {reason}")
+
+    top_allowed = ["id", "version", "image", "capabilities", "risk", "resources", "contract", "probe"]
+    if not isinstance(doc, dict):
+        err("top-level document must be a mapping")
+        sys.exit(EXIT_CONTRACT_VIOLATION)
+    _reject_unknown_keys(doc, top_allowed, "", errs)
+    _require_keys(doc, top_allowed, "", errs)
+
+    if _check_type(doc.get("id"), "string", "id", errs):
+        if not KEBAB_RE.fullmatch(doc["id"]):
+            errs.append("id must be kebab-case ([a-z0-9-])")
+    if doc.get("version") is not None and not _check_type(doc.get("version"), "int", "version", errs):
+        pass
+    elif isinstance(doc.get("version"), int) and doc["version"] < 1:
+        errs.append("version must be >= 1")
+    if _check_type(doc.get("image"), "string", "image", errs):
+        image = doc["image"]
+        if "@sha256:" not in image:
+            errs.append("image must be digest-pinned (<repo>@sha256:<digest>), never :tag")
+        elif PENDING_MARKER in image.split("@sha256:", 1)[1]:
+            pass  # PENDING digest is allowed at v0; emitted with the TODO comment
+        elif not DIGEST_RE.fullmatch(image):
+            errs.append("image digest must be 64 hex chars after @sha256:")
+
+    caps = doc.get("capabilities")
+    if _check_type(caps, "map", "capabilities", errs):
+        caps_allowed = ["network", "filesystem", "exec", "browser", "raw_sockets", "identities"]
+        _reject_unknown_keys(caps, caps_allowed, "capabilities", errs)
+        _require_keys(caps, caps_allowed, "capabilities", errs)
+        if _check_type(caps.get("network"), "string", "capabilities.network", errs):
+            if caps["network"] not in ("egress-only", "none"):
+                errs.append("capabilities.network must be egress-only|none (never ingress)")
+        if _check_type(caps.get("filesystem"), "list[str]", "capabilities.filesystem", errs):
+            for entry in caps["filesystem"]:
+                if not MOUNT_RE.fullmatch(entry):
+                    errs.append(f"capabilities.filesystem entry {entry!r} must be r:/path or w:/path")
+        for flag in ("exec", "browser", "raw_sockets"):
+            _check_type(caps.get(flag), "bool", f"capabilities.{flag}", errs)
+        if _check_type(caps.get("identities"), "string", "capabilities.identities", errs):
+            if caps["identities"] not in ("none", "injected"):
+                errs.append("capabilities.identities must be none|injected (broker only)")
+
+    risk = doc.get("risk")
+    if _check_type(risk, "map", "risk", errs):
+        risk_allowed = ["mode", "invasive", "destructive", "oob_callbacks", "authority"]
+        _reject_unknown_keys(risk, risk_allowed, "risk", errs)
+        _require_keys(risk, ["mode", "invasive", "destructive", "oob_callbacks"], "risk", errs)
+        if _check_type(risk.get("mode"), "string", "risk.mode", errs):
+            if risk["mode"] not in ("passive", "active"):
+                errs.append("risk.mode must be passive|active")
+            elif risk["mode"] == "active" and risk.get("authority") != "pending":
+                errs.append(
+                    "risk.mode=active requires the explicit marker risk.authority: pending "
+                    "(active tiers sealed until slotctl authority)"
+                )
+        for flag in ("invasive", "destructive"):
+            _check_type(risk.get(flag), "bool", f"risk.{flag}", errs)
+        _check_type(risk.get("oob_callbacks"), "string", "risk.oob_callbacks", errs)
+        if "authority" in risk:
+            _check_type(risk.get("authority"), "string", "risk.authority", errs)
+
+    res = doc.get("resources")
+    if _check_type(res, "map", "resources", errs):
+        res_allowed = ["cpu", "mem", "pids", "disk", "wall", "egress"]
+        _reject_unknown_keys(res, res_allowed, "resources", errs)
+        _require_keys(res, res_allowed, "resources", errs)
+        _check_type(res.get("cpu"), "int", "resources.cpu", errs)
+        for field in ("mem", "disk", "wall"):
+            _check_type(res.get(field), "string", f"resources.{field}", errs)
+        _check_type(res.get("pids"), "int", "resources.pids", errs)
+        egress = res.get("egress")
+        if _check_type(egress, "map", "resources.egress", errs):
+            _reject_unknown_keys(egress, ["reqs", "bytes"], "resources.egress", errs)
+            _require_keys(egress, ["reqs", "bytes"], "resources.egress", errs)
+            _check_type(egress.get("reqs"), "int", "resources.egress.reqs", errs)
+            _check_type(egress.get("bytes"), "string", "resources.egress.bytes", errs)
+
+    con = doc.get("contract")
+    if _check_type(con, "map", "contract", errs):
+        con_allowed = ["input", "output", "exit_codes", "heartbeat"]
+        _reject_unknown_keys(con, con_allowed, "contract", errs)
+        _require_keys(con, con_allowed, "contract", errs)
+        for section in ("input", "output"):
+            sub = con.get(section)
+            if _check_type(sub, "map", f"contract.{section}", errs):
+                sub_allowed = ["schema", "mount"] if section == "input" else ["findings", "artifacts"]
+                _reject_unknown_keys(sub, sub_allowed, f"contract.{section}", errs)
+                _require_keys(sub, sub_allowed, f"contract.{section}", errs)
+                for field in sub_allowed:
+                    _check_type(sub.get(field), "string", f"contract.{section}.{field}", errs)
+        codes = con.get("exit_codes")
+        if _check_type(codes, "map", "contract.exit_codes", errs):
+            got = {str(k): str(v) for k, v in codes.items()}
+            if got != CANONICAL_EXIT_CODES:
+                errs.append(
+                    "contract.exit_codes must be exactly the canonical table "
+                    "0:ok,2:bad_input,3:transient,4:auth_required,5:blocked,6:budget,7:crash,8:timeout"
+                )
+        hb = con.get("heartbeat")
+        if _check_type(hb, "map", "contract.heartbeat", errs):
+            _reject_unknown_keys(hb, ["kind", "stall_after"], "contract.heartbeat", errs)
+            _require_keys(hb, ["kind", "stall_after"], "contract.heartbeat", errs)
+            _check_type(hb.get("kind"), "string", "contract.heartbeat.kind", errs)
+            _check_type(hb.get("stall_after"), "string", "contract.heartbeat.stall_after", errs)
+
+    probe = doc.get("probe")
+    if _check_type(probe, "map", "probe", errs):
+        probe_allowed = ["max_targets", "wall", "assert"]
+        _reject_unknown_keys(probe, probe_allowed, "probe", errs)
+        _require_keys(probe, probe_allowed, "probe", errs)
+        _check_type(probe.get("max_targets"), "int", "probe.max_targets", errs)
+        _check_type(probe.get("wall"), "string", "probe.wall", errs)
+        _check_type(probe.get("assert"), "list[str]", "probe.assert", errs)
+
+    if errs:
+        for reason in errs:
+            print(f"contract: {contract_path}: {reason}", file=sys.stderr)
+        sys.exit(EXIT_CONTRACT_VIOLATION)
+    return doc
+
+
+# ---------------------------------------------------------------------------
+# Value parsers for quantities the wiring needs as numbers
+# ---------------------------------------------------------------------------
+
+def parse_duration_seconds(text: str) -> int:
+    m = re.fullmatch(r"(\d+)(ms|s|m|h)", text.strip())
+    if not m:
+        raise SystemExit(f"contract: unparsable duration {text!r}")
+    n = int(m.group(1))
+    return {"ms": (n + 999) // 1000, "s": n, "m": n * 60, "h": n * 3600}[m.group(2)]
+
+
+def parse_bytes(text: str) -> int:
+    m = re.fullmatch(r"(\d+)(B|Ki|Mi|Gi|Ti)?", text.strip())
+    if not m:
+        raise SystemExit(f"contract: unparsable byte size {text!r}")
+    factor = {"B": 1, None: 1, "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4}[m.group(2)]
+    return int(m.group(1)) * factor
+
+
+# ---------------------------------------------------------------------------
+# Deterministic emitter (module-contract §2 shape)
+# ---------------------------------------------------------------------------
+
+def render_wiring(c: dict) -> str:
+    module_id = c["id"]
+    version = c["version"]
+    image = c["image"]
+    pending = PENDING_MARKER in image.split("@sha256:", 1)[1] if "@sha256:" in image else False
+    wall_seconds = parse_duration_seconds(c["resources"]["wall"])
+    egress_budget = f"{c['resources']['egress']['reqs']},{parse_bytes(c['resources']['egress']['bytes'])}"
+    stall = parse_duration_seconds(c["contract"]["heartbeat"]["stall_after"])
+    probe_wall = parse_duration_seconds(c["probe"]["wall"])
+    asserts = ", ".join(c["probe"]["assert"])
+    in_mount = c["contract"]["input"]["mount"].split(":")[0]  # /job/in
+    out_dir = c["contract"]["output"]["artifacts"].rsplit("artifacts/", 1)[0]  # /job/out/
+    out_mount = out_dir.rstrip("/")
+
+    lines: list[str] = []
+    add = lines.append
+
+    add("# " + "=" * 77)
+    add(f"# {module_id} — GENERATED engine wiring. Source of truth: contract.yaml (v{version}).")
+    add("# Regenerate: python3 tools/gen_module.py " + f"modules/{module_id}/contract.yaml")
+    add("# Do not hand-edit; CI re-generates and diffs (post-v0).")
+    add("# " + "=" * 77)
+    if pending:
+        add(PENDING_COMMENT + " — wiring is provisional until the image digest lands.")
+    add("kind: module")
+    add(f"name: {module_id}")
+    add(f"description: TargetScout module {module_id} (risk.mode={c['risk']['mode']}, generated from contract v{version})")
+    add("tags: targetscout, module, " + c["risk"]["mode"])
+    add("")
+    add("# --- box wiring (contract capabilities/resources; enforced by the box broker + T1 proxy)")
+    add("runner: docker")
+    add("runner_config:")
+    add(f"  image: {image}")
+    add(f"  network: lane-net-{{{{TS_RUN_ID}}}}")
+    add("  env:")
+    add('    TS_LANE: "{{TS_LANE}}"        # the ONLY egress (mitmproxy lane)')
+    add('    TS_RUN_ID: "{{TS_RUN_ID}}"')
+    add(f'    TS_BUDGET: "{{{{TS_BUDGET}}}}"      # proxy-side token bucket: {egress_budget}')
+    add("  volumes:")
+    add(f'    - "{{{{jobdir}}}}/in:{in_mount}:ro"')
+    add(f'    - "{{{{jobdir}}}}/out:{out_mount}:rw"   # the only writable path')
+    add("  workdir: " + out_mount)
+    add("")
+    add("# --- parameters (every template variable above is defined here)")
+    add("params:")
+    add("  - name: Target")
+    add("    type: string")
+    add("    required: true")
+    add(f"  - name: jobdir")
+    add('    default: "{{Output}}/' + module_id + '"')
+    add("  - name: TS_RUN_ID")
+    add("    generator: uuid()")
+    add("  - name: TS_LANE")
+    add('    default: "http://127.0.0.1:8099"   # fixture lane (synthetic only)')
+    add("  - name: TS_BUDGET")
+    add(f'    default: "{egress_budget}"')
+    add("")
+    add("# --- hooks: box broker provisions the lane BEFORE, tears down AFTER (ADR 0011 seam)")
+    add("hooks:")
+    add("  pre_scan_steps:")
+    add("    - name: boxbroker-provision")
+    add("      type: bash")
+    add(f"      command: '/opt/ts/boxbroker provision {module_id}'   # stub (L3): .NET desk daemon over the 0700 unix socket")
+    add("  post_scan_steps:")
+    add("    - name: boxbroker-teardown")
+    add("      type: bash")
+    add(f"      command: '/opt/ts/boxbroker teardown {module_id}'   # stub (L3)")
+    add("")
+    add("# --- steps")
+    add("steps:")
+    add("  # slotctl authority check: policy gate reads contract.yaml (risk/resources/identities)")
+    add("  - name: slotctl-check")
+    add("    type: function")
+    add(f'    log: "slotctl check for {module_id}"')
+    add(f"    function: 'slotctl_check(\"{module_id}\")'   # stub (L3)")
+    add("    exports:")
+    add('      slotctl_status: "ok"   # literal fallback; the real function exports the verdict')
+    add("")
+    add(f"  # heartbeat: {c['contract']['heartbeat']['kind']}, stall_after {c['contract']['heartbeat']['stall_after']} ({stall}s)")
+    add("  - name: " + module_id + "-run")
+    add("    type: bash")
+    add('    log: "Probing {{Target}} through the lane proxy"')
+    add('    pre_condition: \'{{slotctl_status}} == "ok"\'')
+    add(f"    timeout: {wall_seconds}")
+    add(f"    command: '/opt/ts/run-module {module_id} {{{{Target}}}}'   # fixed entrypoint in the image")
+    add("    exports:")
+    add('      module_exit_code: "0"   # stub (L3): wired to the run-module exit code')
+    add("")
+    add("  # block signals refine routing; exit codes decide it (contract.md §1)")
+    add("  - name: block-signal-classifier")
+    add("    type: bash")
+    add('    log: "Scanning run output for \'signal: block class=...\' lines"')
+    add("    command: 'grep -c \"signal: block class=\" \"{{jobdir}}/out/runner.log\" || true'")
+    add("    exports:")
+    add('      block_class: "none"   # stub (L3): classifier verdict from the signal lines')
+    add("")
+    add("  # decision routing: the module exit-code map -> goto/_end (upstream switch/case schema)")
+    add("  - name: exit-code-routing")
+    add("    type: function")
+    add('    log: "Routing {{ModuleName}} exit {{module_exit_code}}"')
+    add("    function: 'log_info(\"exit={{module_exit_code}} class={{block_class}}\")'")
+    add("    decision:")
+    add(f'      switch: "{{{{module_exit_code}}}}"')
+    add("      cases:")
+    add('        "0": { goto: _end }                  # ok -> continue')
+    add('        "2": { goto: _end }                  # bad_input -> fail visit, record, continue')
+    add('        "3": { goto: retry-with-backoff }    # transient -> retry (max 2)')
+    add('        "4": { goto: _end }                  # auth_required -> identity broker queue (stub: end)')
+    add('        "5": { goto: park-blocked }          # blocked -> park + classifier verdict')
+    add('        "6": { goto: park-blocked }          # budget -> park')
+    add('        "7": { goto: _end }                  # crash -> fail visit')
+    add('        "8": { goto: _end }                  # timeout -> fail visit')
+    add("      default: { goto: _end }")
+    add("")
+    add("  - name: retry-with-backoff")
+    add("    type: bash")
+    add('    log: "Transient failure — retrying with backoff (max 2, enforced by the orchestrator)"')
+    add("    timeout: " + str(wall_seconds + 30))
+    add(f"    command: 'sleep 30 && /opt/ts/run-module {module_id} {{{{Target}}}}'")
+    add("")
+    add("  - name: park-blocked")
+    add("    type: bash")
+    add('    log: "Parking visit after block/budget verdict"')
+    add("    command: 'echo \"park: {{Target}} class={{block_class}}\"'")
+    add("    decision:")
+    add("      conditions:")
+    add('        - if: \'{{block_class}} != "http_block" && {{block_class}} != "none"\'')
+    add("          goto: retry-with-backoff   # soft/bot-class block -> treat as transient")
+    add("      # fall-through: hard block -> workflow ends, visit stays parked")
+    add("")
+    add("# --- probe (canary) summary — enforced by the probe path, not this wiring")
+    add(f"# probe: max_targets {c['probe']['max_targets']}, wall {c['probe']['wall']} ({probe_wall}s),")
+    add(f"# asserts: {asserts}; probe failure exits 3 (transient).")
+    add("# fixtures are synthetic and baked into the image — this wiring never aims at the target.")
+    return "\n".join(lines) + "\n"
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+def main(argv: list[str]) -> int:
+    ap = argparse.ArgumentParser(description="Generate Osmedeus engine wiring from a module contract.")
+    ap.add_argument("contract", help="path to the module contract.yaml")
+    ap.add_argument("--check", action="store_true",
+                    help="do not write; exit 1 if the committed generated.module.yaml differs")
+    args = ap.parse_args(argv)
+
+    contract_path = Path(args.contract)
+    if not contract_path.is_file():
+        print(f"contract: {contract_path}: no such file", file=sys.stderr)
+        return EXIT_CONTRACT_VIOLATION
+
+    try:
+        doc = validate_contract(parse_contract_yaml(contract_path.read_text(encoding="utf-8")), str(contract_path))
+        wiring = render_wiring(doc)
+    except ContractError as e:
+        print(f"contract: {contract_path}: {e}", file=sys.stderr)
+        return EXIT_CONTRACT_VIOLATION
+    except SystemExit as e:
+        if isinstance(e.code, int):
+            return e.code
+        print(str(e.code), file=sys.stderr)
+        return EXIT_CONTRACT_VIOLATION
+
+    out_path = contract_path.parent / "generated.module.yaml"
+    wiring_sha = hashlib.sha256(wiring.encode()).hexdigest()
+    if args.check:
+        committed = out_path.read_text(encoding="utf-8") if out_path.is_file() else ""
+        if committed != wiring:
+            h_old = hashlib.sha256(committed.encode()).hexdigest() if committed else "absent"
+            print(f"generated.module.yaml is stale (contract {wiring_sha} != committed {h_old}); "
+                  f"re-run gen_module.py and commit", file=sys.stderr)
+            return EXIT_CHECK_MISMATCH
+        print(f"ok: {out_path} matches contract (sha256 {wiring_sha})")
+        return EXIT_OK
+
+    out_path.write_text(wiring, encoding="utf-8")
+    digest = hashlib.sha256(wiring.encode()).hexdigest()
+    print(f"wrote {out_path} (sha256 {digest})")
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,116 @@
+# =============================================================================
+# httpx-probe — GENERATED engine wiring. Source of truth: contract.yaml (v1).
+# Regenerate: python3 tools/gen_module.py modules/httpx-probe/contract.yaml
+# Do not hand-edit; CI re-generates and diffs (post-v0).
+# =============================================================================
+# TODO(L3): pin digest — wiring is provisional until the image digest lands.
+kind: module
+name: httpx-probe
+description: TargetScout module httpx-probe (risk.mode=passive, generated from contract v1)
+tags: targetscout, module, passive
+
+# --- box wiring (contract capabilities/resources; enforced by the box broker + T1 proxy)
+runner: docker
+runner_config:
+  image: registry.local/ts/httpx@sha256:PENDING-L3
+  network: lane-net-{{TS_RUN_ID}}
+  env:
+    TS_LANE: "{{TS_LANE}}"        # the ONLY egress (mitmproxy lane)
+    TS_RUN_ID: "{{TS_RUN_ID}}"
+    TS_BUDGET: "{{TS_BUDGET}}"      # proxy-side token bucket: 2000,52428800
+  volumes:
+    - "{{jobdir}}/in:/job/in:ro"
+    - "{{jobdir}}/out:/job/out:rw"   # the only writable path
+  workdir: /job/out
+
+# --- parameters (every template variable above is defined here)
+params:
+  - name: Target
+    type: string
+    required: true
+  - name: jobdir
+    default: "{{Output}}/httpx-probe"
+  - name: TS_RUN_ID
+    generator: uuid()
+  - name: TS_LANE
+    default: "http://127.0.0.1:8099"   # fixture lane (synthetic only)
+  - name: TS_BUDGET
+    default: "2000,52428800"
+
+# --- hooks: box broker provisions the lane BEFORE, tears down AFTER (ADR 0011 seam)
+hooks:
+  pre_scan_steps:
+    - name: boxbroker-provision
+      type: bash
+      command: '/opt/ts/boxbroker provision httpx-probe'   # stub (L3): .NET desk daemon over the 0700 unix socket
+  post_scan_steps:
+    - name: boxbroker-teardown
+      type: bash
+      command: '/opt/ts/boxbroker teardown httpx-probe'   # stub (L3)
+
+# --- steps
+steps:
+  # slotctl authority check: policy gate reads contract.yaml (risk/resources/identities)
+  - name: slotctl-check
+    type: function
+    log: "slotctl check for httpx-probe"
+    function: 'slotctl_check("httpx-probe")'   # stub (L3)
+    exports:
+      slotctl_status: "ok"   # literal fallback; the real function exports the verdict
+
+  # heartbeat: proxy-activity, stall_after 90s (90s)
+  - name: httpx-probe-run
+    type: bash
+    log: "Probing {{Target}} through the lane proxy"
+    pre_condition: '{{slotctl_status}} == "ok"'
+    timeout: 900
+    command: '/opt/ts/run-module httpx-probe {{Target}}'   # fixed entrypoint in the image
+    exports:
+      module_exit_code: "0"   # stub (L3): wired to the run-module exit code
+
+  # block signals refine routing; exit codes decide it (contract.md §1)
+  - name: block-signal-classifier
+    type: bash
+    log: "Scanning run output for 'signal: block class=...' lines"
+    command: 'grep -c "signal: block class=" "{{jobdir}}/out/runner.log" || true'
+    exports:
+      block_class: "none"   # stub (L3): classifier verdict from the signal lines
+
+  # decision routing: the module exit-code map -> goto/_end (upstream switch/case schema)
+  - name: exit-code-routing
+    type: function
+    log: "Routing {{ModuleName}} exit {{module_exit_code}}"
+    function: 'log_info("exit={{module_exit_code}} class={{block_class}}")'
+    decision:
+      switch: "{{module_exit_code}}"
+      cases:
+        "0": { goto: _end }                  # ok -> continue
+        "2": { goto: _end }                  # bad_input -> fail visit, record, continue
+        "3": { goto: retry-with-backoff }    # transient -> retry (max 2)
+        "4": { goto: _end }                  # auth_required -> identity broker queue (stub: end)
+        "5": { goto: park-blocked }          # blocked -> park + classifier verdict
+        "6": { goto: park-blocked }          # budget -> park
+        "7": { goto: _end }                  # crash -> fail visit
+        "8": { goto: _end }                  # timeout -> fail visit
+      default: { goto: _end }
+
+  - name: retry-with-backoff
+    type: bash
+    log: "Transient failure — retrying with backoff (max 2, enforced by the orchestrator)"
+    timeout: 930
+    command: 'sleep 30 && /opt/ts/run-module httpx-probe {{Target}}'
+
+  - name: park-blocked
+    type: bash
+    log: "Parking visit after block/budget verdict"
+    command: 'echo "park: {{Target}} class={{block_class}}"'
+    decision:
+      conditions:
+        - if: '{{block_class}} != "http_block" && {{block_class}} != "none"'
+          goto: retry-with-backoff   # soft/bot-class block -> treat as transient
+      # fall-through: hard block -> workflow ends, visit stays parked
+
+# --- probe (canary) summary — enforced by the probe path, not this wiring
+# probe: max_targets 5, wall 120s (120s),
+# asserts: http_200_ratio>0.5, artifacts_nonempty; probe failure exits 3 (transient).
+# fixtures are synthetic and baked into the image — this wiring never aims at the target.

@@ -1,0 +1,53 @@
+# httpx-probe — module contract (module-contract.md §1 fields, verbatim names).
+# THE source of truth; engine wiring is generated:
+#   python3 tools/gen_module.py modules/httpx-probe/contract.yaml
+# v0 is PASSIVE: observation only, egress through the lane proxy, no identities.
+id: httpx-probe
+version: 1
+image: registry.local/ts/httpx@sha256:PENDING-L3
+capabilities:
+  network: egress-only
+  filesystem: [r:/job/in, w:/job/out]
+  exec: false
+  browser: false
+  raw_sockets: false
+  identities: none
+risk:
+  mode: passive
+  invasive: false
+  destructive: false
+  oob_callbacks: disabled
+resources:
+  cpu: 1
+  mem: 512Mi
+  pids: 128
+  disk: 2Gi
+  wall: 15m
+  egress:
+    reqs: 2000
+    bytes: 50Mi
+contract:
+  input:
+    schema: targets.v1.json
+    mount: /job/in:ro
+  output:
+    findings: /job/out/findings.jsonl#finding.v1
+    artifacts: /job/out/artifacts/
+  exit_codes:
+    0: ok
+    2: bad_input
+    3: transient
+    4: auth_required
+    5: blocked
+    6: budget
+    7: crash
+    8: timeout
+  heartbeat:
+    kind: proxy-activity
+    stall_after: 90s
+probe:
+  max_targets: 5
+  wall: 120s
+  assert:
+    - http_200_ratio>0.5
+    - artifacts_nonempty
