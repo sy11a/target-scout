@@ -12,7 +12,7 @@ change fails the gate.
 | # | File | Change | Reason | Upstream PR? | Budget |
 |---|------|--------|--------|--------------|--------|
 | 1 | AGENTS.md | upstream symlink replaced by the sy11a constitution | fork bootstrap, sanctioned deviation 1 (see below) | no | 100 |
-| 2 | CLAUDE.md | symlink retargeted to AGENTS.md (house convention) | fork bootstrap, sanctioned deviation 1 (see below) | no | 5 |
+| 2 | CLAUDE.md | upstream 38KB guide replaced by a symlink to AGENTS.md (guide preserved verbatim at CLAUDE-upstream.md) | fork bootstrap, sanctioned deviation 1 (see below) | no | 750 |
 | 3 | .gitignore | sy11a block appended (docs/handoff, lean-worker runtime dirs) | fork bootstrap, sanctioned deviation 2 (see below) | no | 20 |
 
 <!-- no entries yet; the table above is intentionally empty while our Go diff is zero -->
