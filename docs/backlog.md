@@ -25,9 +25,10 @@ Queue of specs and work items. Decision record: `docs/specs/base-evaluation.md` 
 - [ ] sing-box licence check (NOASSERTION) before adoption as lane transport
 - [x] Go toolchain on the desk — installed 2026-12-16 user-space: go1.27.5 at
       `~/.local/share/go-sdk/go1.27.5`, `go`/`gofmt` symlinked into `~/.local/bin`
-      (no root needed; go.mod wants 1.26.10, satisfied). System-wide dnf alternative
-      for the operator: `sudo dnf install -y golang` — if installed, remove the
-      ~/.local/bin symlinks to avoid two Gos
+      (no root needed; go.mod wants 1.26.10, satisfied). Both writer gates verified
+      green on the full upstream tree: `go build ./...` rc=0, `go vet ./...` rc=0.
+      System-wide dnf alternative for the operator: `sudo dnf install -y golang` —
+      if installed, remove the ~/.local/bin symlinks to avoid two Gos
 
 ## Merge-notes (upstream)
 
