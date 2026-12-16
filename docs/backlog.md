@@ -29,7 +29,7 @@ Queue of specs and work items. Decision record: `docs/specs/base-evaluation.md` 
 
 ## Quality gates (wired)
 
-- sy11a_gatekit v0 (ad0ec5804f80) pinned; CI `gates` workflow green (seam vs pin +
+- sy11a_gatekit r2 (fb66309117c8af7efb7d7872b1b6ddfb518559e8 = fb66309-line) pinned; CI `gates` workflow green (seam vs pin +
   all gates since pin); writer profile gate chain = go build/vet + gatekit all
   --base origin/main; ledger rows for the three sanctioned bootstrap deviations
   (AGENTS.md 100 / CLAUDE.md 750 / .gitignore 20); gate-set ruling lives in

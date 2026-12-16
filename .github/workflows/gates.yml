@@ -16,7 +16,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: sy11a/sy11a_gatekit
-          ref: ad0ec5804f805fe4b7071d639e8b02799daa4148
+          ref: fb66309117c8af7efb7d7872b1b6ddfb518559e8
           path: gatekit-tools
       - uses: astral-sh/setup-uv@v5
         with:
