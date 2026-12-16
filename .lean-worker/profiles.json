@@ -56,8 +56,58 @@
         "onFail": "retryWriter"
       }
     },
+    "code-glm-dotnet": {
+      "model": "zai-coding-plan/glm-5.3-flash",
+      "effort": "medium",
+      "tools": [
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(ls:*)",
+        "Bash(mkdir:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(sort)",
+        "Bash(grep:*)",
+        "Bash(dotnet build:*)",
+        "Bash(dotnet format:*)",
+        "Bash(dotnet test:*)"
+      ],
+      "maxBudgetUsd": 5,
+      "gate": {
+        "commands": [
+          {
+            "name": "build",
+            "command": [
+              "dotnet", "build", "src/TsDossier/TsDossier.csproj", "-v", "q"
+            ],
+            "timeoutMinutes": 10
+          },
+          {
+            "name": "gatekit",
+            "command": [
+              "/home/admin/Repository_v2/sy11a_gatekit/bin/gatekit",
+              "all",
+              "--base",
+              "origin/main"
+            ],
+            "timeoutMinutes": 15
+          }
+        ],
+        "onFail": "retryWriter"
+      }
+    },
     "tests-claude": {
-      "model": "openrouter-relay/anthropic/claude-sonnet-5.5",
+      "model": "sonnet",
+      "effort": "medium",
       "tools": [
         "Read",
         "Edit",
@@ -74,20 +124,16 @@
         "Bash(tail:*)",
         "Bash(wc:*)",
         "Bash(grep:*)",
+        "Bash(dotnet build:*)",
+        "Bash(dotnet test:*)",
         "Bash(go build:*)",
         "Bash(go vet:*)",
-        "Bash(go test:*)",
-        "Bash(go mod:*)",
-        "Bash(make test-unit:*)"
+        "Bash(uvx:*)"
       ],
-      "maxBudgetUsd": 5,
-      "runtime": "opencode"
+      "maxBudgetUsd": 5
     },
     "review": {
-      "model": [
-        "openrouter-relay/google/gemini-3.1-pro-preview",
-        "openrouter-relay/anthropic/claude-opus-5.5"
-      ],
+      "model": "opus",
       "effort": "medium",
       "tools": [
         "Read",
@@ -98,18 +144,19 @@
       "allowedTools": [
         "Bash(git diff:*)",
         "Bash(git status:*)",
+        "Bash(git show:*)",
         "Bash(ls:*)",
         "Bash(head:*)",
         "Bash(tail:*)",
         "Bash(wc:*)",
         "Bash(cat:*)",
-        "Bash(git show:*)",
         "Bash(diff:*)",
-        "Bash(grep:*)"
+        "Bash(grep:*)",
+        "Bash(uvx:*)",
+        "Bash(dotnet test:*)",
+        "Bash(dotnet build:*)"
       ],
-      "maxBudgetUsd": 15,
-      "wrapUpAt": 0.9,
-      "runtime": "opencode"
+      "maxBudgetUsd": 5
     }
   }
 }

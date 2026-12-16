@@ -163,6 +163,13 @@ The genuinely never-needed part is the premium content and (arguably) tmux/TS gl
   receive identities (identity broker injects per run, browser executor only). Engine
   DB holds operational state only. Structural law — changes only by a new
   decision-record entry.
+- D9: v1 scope and placement (operator word 2026-12-17 "да, делай" — delegated
+  defaults per the backlog proposal): v1 must-haves = box profile, policy gate,
+  block classifier, dossier + felixCore emitter (RU pack + cost ledger second
+  wave); box location = desk-only for v1 (podman boxes on the workstation;
+  VPS lanes deferred to an open backlog ruling). Slice plan:
+  `vertical-slice.md` (legs L1–L6, success criterion = custody-sealed evidence
+  bundle traced to a box run through the slotctl ledger).
 
 Next: architecture doc (components → Osmedeus constructs mapping, box network topology,
 data flow to felixCore) → module contract spec → first vertical slice (one RU target,
