@@ -11,7 +11,12 @@ change fails the gate.
 
 | # | File | Change | Reason | Upstream PR? | Budget |
 |---|------|--------|--------|--------------|--------|
-| — | — | none yet | — | — | — |
+| 1 | AGENTS.md | upstream symlink replaced by the sy11a constitution | fork bootstrap, sanctioned deviation 1 (see below) | no | 100 |
+| 2 | CLAUDE.md | symlink retargeted to AGENTS.md (house convention) | fork bootstrap, sanctioned deviation 1 (see below) | no | 5 |
+| 3 | .gitignore | sy11a block appended (docs/handoff, lean-worker runtime dirs) | fork bootstrap, sanctioned deviation 2 (see below) | no | 20 |
+
+<!-- no entries yet; the table above is intentionally empty while our Go diff is zero -->
+
 
 ## Sanctioned fork-bootstrap deviations (2026-12-16)
 
