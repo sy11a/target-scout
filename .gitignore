@@ -73,3 +73,6 @@ platform/osmedeus-dashboard/next-env.d.ts
 # The repo-wide .agents rule is for this repo's own agent config; the vendored
 # sub-projects track theirs upstream, so a sync-out must not delete them.
 !platform/*/.agents/
+
+# --- sy11a additions (fork bootstrap 2026-12-16) ---
+docs/handoff/

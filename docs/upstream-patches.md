@@ -1,0 +1,20 @@
+# Upstream patch ledger
+
+Every in-tree change to upstream (j3ssie/osmedeus) files lands here, one entry per
+patch: file, what changed, why, whether it is an upstream-PR candidate. Prefer zero
+entries: new files and documented extension points (custom runners, step executors,
+functions, CLI) over editing upstream files (D7).
+
+| # | File | Change | Reason | Upstream PR? |
+|---|------|--------|--------|--------------|
+| — | — | none yet | — | — |
+
+## Sanctioned fork-bootstrap deviations (2026-12-16)
+
+1. Root `AGENTS.md`: upstream's symlink (→ `CLAUDE.md`) replaced by the sy11a
+   constitution; `CLAUDE.md` is now a symlink to `AGENTS.md` (the house convention);
+   upstream's guide preserved verbatim at `CLAUDE-upstream.md` (renamed, content
+   untouched). On upstream updates that touch their `CLAUDE.md`, merge the change into
+   `CLAUDE-upstream.md`; never edit that file's content.
+2. `.gitignore`: sy11a additions appended in a marked block at the end
+   (`docs/handoff/`). On conflict, re-append our block.

@@ -1,0 +1,105 @@
+{
+  "defaultProfile": "code-glm",
+  "profiles": {
+    "code-glm": {
+      "model": "zai-coding-plan/glm-5.3-flash",
+      "tools": [
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(ls:*)",
+        "Bash(mkdir:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(sort)",
+        "Bash(grep:*)",
+        "Bash(go build:*)",
+        "Bash(go vet:*)",
+        "Bash(go test:*)",
+        "Bash(go mod:*)",
+        "Bash(make build:*)",
+        "Bash(make lint:*)",
+        "Bash(make fmt:*)"
+      ],
+      "maxBudgetUsd": 5,
+      "gate": {
+        "commands": [
+          {
+            "name": "build",
+            "command": ["go", "build", "./..."],
+            "timeoutMinutes": 15
+          },
+          {
+            "name": "vet",
+            "command": ["go", "vet", "./..."],
+            "timeoutMinutes": 15
+          }
+        ],
+        "onFail": "retryWriter"
+      }
+    },
+    "tests-claude": {
+      "model": "openrouter-relay/anthropic/claude-sonnet-5.5",
+      "tools": [
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(ls:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(grep:*)",
+        "Bash(go build:*)",
+        "Bash(go vet:*)",
+        "Bash(go test:*)",
+        "Bash(go mod:*)",
+        "Bash(make test-unit:*)"
+      ],
+      "maxBudgetUsd": 5,
+      "runtime": "opencode"
+    },
+    "review": {
+      "model": [
+        "openrouter-relay/google/gemini-3.1-pro-preview",
+        "openrouter-relay/anthropic/claude-opus-5.5"
+      ],
+      "effort": "medium",
+      "tools": [
+        "Read",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(ls:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(cat:*)",
+        "Bash(git show:*)",
+        "Bash(diff:*)",
+        "Bash(grep:*)"
+      ],
+      "maxBudgetUsd": 15,
+      "wrapUpAt": 0.9,
+      "runtime": "opencode"
+    }
+  }
+}
