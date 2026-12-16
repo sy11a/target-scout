@@ -1,0 +1,14 @@
+- The determinism claim itself: ruff/mypy/pyright output stability across versions
+  and machines; is a "deterministic gate" real or does tool-drift break it?
+- Type-checking soundness: mypy/pyright both have unsound corners — attack the idea
+  that type gates catch the bugs that matter for hostile-input code.
+- Security-linting value: bandit/semgrep FP noise on our kind of code (HTTP clients,
+  subprocess wrappers, pickle-adjacent deserialization) — do these gates earn their
+  slot or get muted within a month?
+- Coverage floors as theater: line coverage says nothing about adversarial-input
+  paths; attack the coverage-gate recommendation, propose what better proxy exists.
+- Tool-chain weight for a solo desk: 7 gates x pinned versions x upgrade churn —
+  YAGNI argument: which gates die first in practice?
+- The parity-gap framing: maybe the right answer is "Python will never have roslyn
+  parity, spend the effort on runtime assertions instead" — attack the tool-first
+  framing.

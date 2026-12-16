@@ -1,0 +1,32 @@
+You are researching for a solo security-engineering desk building a target-scouting
+engine. Our production Python (3.12+) is: a browser-executor library inside ephemeral
+containers (patchright / curl_cffi / camoucat / browserforge), block classifiers, and
+JSONL bundle writers whose output crosses an untrusted-to-trusted boundary. On the
+.NET side of the same desk we already enforce deterministic quality gates: roslyn
+analyzers + a custom lint tool (deterministic SARIF-style reports, fail-closed exit
+codes), architecture-test gates (layering rules), and mandatory test rounds with
+coverage floors enforced by a lean-worker writer->tests->review loop.
+
+QUESTION: what is the strongest 2025-2026 deterministic quality-gate set for
+production Python to reach equivalent discipline? Cover and compare:
+1. Formatting gate: ruff format + format-diff check (determinism guarantees).
+2. Linting: ruff — which rule families actually matter for our threat model
+   (hostile-input handling, subprocess/eval surfaces), preview vs stable rule sets.
+3. Type checking: mypy vs pyright in 2025-2026 — determinism, config-as-data,
+   strictness tiers, CI cost; can either give architecture-test-like guarantees?
+4. Security linting: bandit vs semgrep for hostile-input code — FP rates, rulesets,
+   determinism; is either worth a gate slot?
+5. Dependency hygiene: uv lock + pip-audit / osv-scanner; hash-pinning; SBOM
+   (cyclonedx-py); what gates run on the box image build vs on the host.
+6. Test gates: pytest + coverage floors (coverage.py/pytest-cov), property-based
+   testing (Hypothesis) — where it pays off for parser/normalizer code.
+7. Wiring: all of the above as cheap deterministic CLI gates (stable exit codes,
+   JSON/SARIF output) for an agent-driven loop; tool-version pinning strategy
+   (uv tool / pipx / devcontainer) and what belongs on the dev machine vs in the box
+   image.
+
+Deliver: (a) a concrete recommended gate set — tool, config sketch, gate command,
+output format, expected runtime; (b) the 3 weakest points of that set; (c) what
+parity gaps remain vs a roslyn-analyzer-class setup (things .NET gates catch that no
+Python gate can). Verify current versions, maintenance status and licence of each
+tool where you can (2026-12 state). English.

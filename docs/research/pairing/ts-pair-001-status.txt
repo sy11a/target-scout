@@ -1,0 +1,7 @@
+step1 glm started 19:18:29
+step1 glm rc=1 size=0 19:18:29
+step1 FAILED (empty or error page), trying glm-5.3-flash fallback 19:18:29
+step1-flash rc=0 size=9727 19:38:41
+step2 opus started 19:38:41
+step2 opus rc=0 size=9428 19:40:00
+done 19:40:00
