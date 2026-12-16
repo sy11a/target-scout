@@ -81,3 +81,7 @@ docs/handoff/
 .lean-worker/system/
 .lean-worker/runs.jsonl
 .lean-worker/handoff.md
+src/**/bin/
+src/**/obj/
+tests/**/bin/
+tests/**/obj/
