@@ -56,6 +56,56 @@
         "onFail": "retryWriter"
       }
     },
+    "code-glm-py": {
+      "model": "zai-coding-plan/glm-5.3-flash",
+      "effort": "medium",
+      "tools": [
+        "Read",
+        "Edit",
+        "Write",
+        "Glob",
+        "Grep",
+        "Bash"
+      ],
+      "allowedTools": [
+        "Bash(git diff:*)",
+        "Bash(git status:*)",
+        "Bash(ls:*)",
+        "Bash(mkdir:*)",
+        "Bash(head:*)",
+        "Bash(tail:*)",
+        "Bash(wc:*)",
+        "Bash(sort)",
+        "Bash(grep:*)",
+        "Bash(python3:*)",
+        "Bash(uvx:*)",
+        "Bash(go build:*)",
+        "Bash(/tmp/opencode/osmedeus-l2:*)"
+      ],
+      "maxBudgetUsd": 5,
+      "gate": {
+        "commands": [
+          {
+            "name": "py-compile",
+            "command": [
+              "python3", "-m", "py_compile", "tools/gen_module.py"
+            ],
+            "timeoutMinutes": 2
+          },
+          {
+            "name": "gatekit",
+            "command": [
+              "/home/admin/Repository_v2/sy11a_gatekit/bin/gatekit",
+              "all",
+              "--base",
+              "origin/main"
+            ],
+            "timeoutMinutes": 15
+          }
+        ],
+        "onFail": "retryWriter"
+      }
+    },
     "code-glm-dotnet": {
       "model": "zai-coding-plan/glm-5.3-flash",
       "effort": "medium",
