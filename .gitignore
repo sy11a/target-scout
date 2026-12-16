@@ -76,3 +76,8 @@ platform/osmedeus-dashboard/next-env.d.ts
 
 # --- sy11a additions (fork bootstrap 2026-12-16) ---
 docs/handoff/
+.lean-worker/inbox/
+.lean-worker/runs/
+.lean-worker/system/
+.lean-worker/runs.jsonl
+.lean-worker/handoff.md
