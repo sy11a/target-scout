@@ -32,7 +32,9 @@ code) > upstream README.
 - Remotes: `origin` = sy11a/target-scout (this fork), `upstream` = j3ssie/osmedeus.
 - The base rides the pinned v5.x line; never track upstream main blindly — merge
   deliberately (`git fetch upstream && git merge upstream/main`) and record what the
-  merge brought into the merge-notes section of `docs/backlog.md`.
+  merge brought into the merge-notes section of `docs/backlog.md`. The pin lives in
+  `docs/upstream-pin` (upstream commit `6c9f6fd` at bootstrap, v5.1.4+5) and is
+  enforced by the seam gate (`gatekit seam`, sy11a_gatekit).
 - **Upstream files are sacred by default** (minimal diff = cheap merges). The two
   sanctioned exceptions, both from fork bootstrap 2026-12-16: (1) root `AGENTS.md` —
   upstream's symlink was replaced by this constitution, upstream's guide preserved

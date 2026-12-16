@@ -5,9 +5,13 @@ patch: file, what changed, why, whether it is an upstream-PR candidate. Prefer z
 entries: new files and documented extension points (custom runners, step executors,
 functions, CLI) over editing upstream files (D7).
 
-| # | File | Change | Reason | Upstream PR? |
-|---|------|--------|--------|--------------|
-| — | — | none yet | — | — |
+The `Budget` column bounds the changed-line count per file (enforced by
+`gatekit seam --pin $(cat docs/upstream-pin)`); a row without Budget means 0 — any
+change fails the gate.
+
+| # | File | Change | Reason | Upstream PR? | Budget |
+|---|------|--------|--------|--------------|--------|
+| — | — | none yet | — | — | — |
 
 ## Sanctioned fork-bootstrap deviations (2026-12-16)
 
