@@ -188,7 +188,7 @@ emitter (T0): verified facts → felixCore evidence bundles → claims + evidenc
 |---|---|---|---|
 | Osmedeus v5 | Go (upstream) | stock, pinned v5.x | zero patches (ledger) |
 | slotctl | .NET | exists (securityLabs) | admission seam |
-| box broker | .NET | to build | modeled on egressd |
+| box broker | .NET | to build | execution choke point for box lanes, **modeled on `egressd`** — the execution daemon of the egress lifecycle service (ADR 0011/0012 pattern: admission vs execution over the 0700 unix-socket seam, Zone-A CLI as the contract boundary). Working authority: `~/Repository_v2/sy11a_egressctl/docs/specs/egress-lifecycle-tool.md` (§4.3 anomaly events, §10 lease protocol) + its ADRs 0001–0008; topology law: `sy11a_securityLabs/docs/adr/0011-two-desk-choke-points.md` and `0012-egress-lifecycle-implementation-topology.md`. NOT a copy of the `egressctl` CLI — egressctl is the umbrella repo whose CLI surface stays the stable contract; the box broker is a sibling daemon for box lanes, joined later as an additional consumer of the same seam (per the securityLabs integration contract) |
 | dossier ingest (+ miner/normalizer) | .NET | to build | single dossier writer |
 | felixCore emitter | .NET | to build | contract with felixCore repo |
 | identity broker | .NET | to build | sops+age, per-run injection |

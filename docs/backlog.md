@@ -23,8 +23,11 @@ Queue of specs and work items. Decision record: `docs/specs/base-evaluation.md` 
 - [ ] LLM gateway spec (U9) — model routing, token budgets, prompt-injection gate; heavy
       tiers must sit behind it
 - [ ] sing-box licence check (NOASSERTION) before adoption as lane transport
-- [ ] Go toolchain on the desk — writer/test gates need `go`; not installed
-      (2026-12-16). Install method = operator call (dnf / toolbox / toolbench-only)
+- [x] Go toolchain on the desk — installed 2026-12-16 user-space: go1.27.5 at
+      `~/.local/share/go-sdk/go1.27.5`, `go`/`gofmt` symlinked into `~/.local/bin`
+      (no root needed; go.mod wants 1.26.10, satisfied). System-wide dnf alternative
+      for the operator: `sudo dnf install -y golang` — if installed, remove the
+      ~/.local/bin symlinks to avoid two Gos
 
 ## Merge-notes (upstream)
 

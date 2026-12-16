@@ -15,8 +15,12 @@ Sources: `docs/specs/brief.md`, `docs/specs/base-evaluation.md`, `docs/research/
   facts, outside this repo.
 - **Detection budget** — slotctl's per-target limit on how much observable scanning a
   target may see in a window; inherited lab-engine law (ADR 0003–0009).
-- **Egressd** — the existing .NET desk daemon owning provider lifecycle and lane
-  journal; the box broker is its sibling for box lanes.
+- **Egressd** — the execution choke point of the egress lifecycle service (provider
+  adapters, L5 lifecycle, journal, reconcile); sibling of slotctl under the ADR 0011
+  two-choke-point topology, implemented in the `sy11a_egressctl` umbrella repo
+  (`docs/specs/egress-lifecycle-tool.md`). The **box broker** (this repo) is a new
+  sibling daemon of the same pattern for box lanes — an additional consumer of the
+  same seam, not a modification of egressctl.
 - **felixCore emitter** — the .NET desk service that turns verified dossier facts into
   felixCore evidence bundles (claims + evidence). The engine's only sink for facts.
 - **Goldfish** — the operating point: LLM compiles a typed plan (`llm` step,
