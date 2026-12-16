@@ -114,6 +114,13 @@ public static class BundleReader
                 return report;
             }
 
+            // findings.jsonl already rejected in the pre-flight: skip parsing
+            // entirely rather than re-reading it.
+            if (report.Rejects.Exists(static r => r.Reason == "not_regular_file" && r.Where == FindingsFileName))
+            {
+                return report;
+            }
+
             ReadFindings(bundleDir, report);
             return report;
         }
@@ -381,6 +388,17 @@ public static class BundleReader
             .OrderBy(static f => f.Name, StringComparer.Ordinal)
             .ToList();
 
+        // Pre-flight at the earliest enumeration point, BEFORE any byte is read:
+        // findings.jsonl must also be a regular file. ReadAllBytes on a FIFO
+        // blocks forever and on a symlink to /dev/zero OOMs; hashing a symlinked
+        // host file leaks content before rejection.
+        var findingsPath = Path.Combine(bundleDir, FindingsFileName);
+        var findingsRejected = File.Exists(findingsPath) && !IsRegularFileNoFollow(findingsPath);
+        if (findingsRejected)
+        {
+            rej.Add(new Reject("not_regular_file", FindingsFileName));
+        }
+
         var fileCount = 0;
         foreach (var entry in names)
         {
@@ -441,8 +459,7 @@ public static class BundleReader
         }
 
         // findings.jsonl hash against the manifest map.
-        var findingsPath = Path.Combine(bundleDir, FindingsFileName);
-        if (report.DeclaredFindingsSha is not null)
+        if (report.DeclaredFindingsSha is not null && !findingsRejected)
         {
             byte[] findingsBytes;
             try

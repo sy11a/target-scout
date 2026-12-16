@@ -73,6 +73,48 @@ public sealed class F2Tests : IDisposable
     }
 
     [Fact]
+    public async Task fifo_findings_rejected()
+    {
+        var b = Bundle(BundleFactory.Good(), "fifo-find");
+        var fp = Path.Combine(b, "findings.jsonl");
+        File.Delete(fp);
+        using (var mk = System.Diagnostics.Process.Start("mkfifo", fp))
+        {
+            mk.WaitForExit();
+            Assert.Equal(0, mk.ExitCode);
+        }
+        try
+        {
+            var task = Task.Run(() => Run("ingest", b, "--dossier", Path.Combine(dir, "fifo-find.db")));
+            (int Code, string Out, string Err) r;
+            try { r = await task.WaitAsync(TimeSpan.FromSeconds(30)); }
+            catch (TimeoutException)
+            {
+                // unblock a hung reader so the test process can finish, then fail
+                try { using var w = new FileStream(fp, FileMode.Open, FileAccess.Write); } catch { }
+                Assert.Fail("ingest hung on FIFO findings.jsonl");
+                return;
+            }
+            Assert.Equal(1, r.Code);
+            Assert.Contains("reject: not_regular_file @ findings.jsonl", Lines(r.Out));
+        }
+        finally { try { File.Delete(fp); } catch (IOException) { } }
+    }
+
+    [Fact]
+    public async Task symlink_findings_rejected()
+    {
+        var b = Bundle(BundleFactory.Good(), "sym-find");
+        var fp = Path.Combine(b, "findings.jsonl");
+        File.Delete(fp);
+        File.CreateSymbolicLink(fp, "/dev/null");
+        var task = Task.Run(() => Run("ingest", b, "--dossier", Path.Combine(dir, "sym-find.db")));
+        var r = await task.WaitAsync(TimeSpan.FromSeconds(30));
+        Assert.Equal(1, r.Code);
+        Assert.Contains("reject: not_regular_file @ findings.jsonl", Lines(r.Out));
+    }
+
+    [Fact]
     public void control_char_in_key_sanitized()
     {
         var b = Bundle(BundleFactory.Good(), "ctl");
