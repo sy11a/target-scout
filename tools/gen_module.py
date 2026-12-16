@@ -13,6 +13,10 @@ Behavior:
   - schema violation (unknown key / missing required field / wrong type,
     including risk.mode=active without the explicit ``authority: pending``
     marker): prints ``contract: <path>: <reason>`` lines to stderr, exit 2.
+  - injection hardening: ``image`` must match the reference grammar
+    ``registry/repo@sha256:<64hex>`` and contract-declared mounts must be
+    absolute container paths without ``{{`` templates or quote/space
+    characters — violations are rejected, never emitted.
   - image digest still the PENDING marker: emits wiring with a
     ``# TODO(L3): pin digest`` comment and exits 0 (CI fails on PENDING once
     L3 lands).
@@ -32,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import posixpath
 import re
 import sys
 from pathlib import Path
@@ -44,7 +49,15 @@ PENDING_MARKER = "PENDING"
 PENDING_COMMENT = "# TODO(L3): pin digest"
 
 KEBAB_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-DIGEST_RE = re.compile(r"^[^@]+@sha256:[0-9a-f]{64}$")
+# image: registry/repo[@...], optional registry :port; no spaces/quotes/braces —
+# anything else is rejected, never emitted as an unsafe plain YAML scalar.
+IMAGE_REPO_RE = re.compile(
+    r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?(?:/[A-Za-z0-9][A-Za-z0-9._-]*)+$")
+DIGEST_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+# contract-declared mounts: absolute container paths, no templates/quotes/spaces
+INPUT_MOUNT_RE = re.compile(r"^/[A-Za-z0-9._][A-Za-z0-9._/-]*:(ro|rw)$")
+OUTPUT_DIR_RE = re.compile(r"^/[A-Za-z0-9._][A-Za-z0-9._/-]*/$")
+BAD_MOUNT_CHARS_RE = re.compile(r"""[{}"\\\s]""")
 MOUNT_RE = re.compile(r"^[rw]:/.+")
 
 CANONICAL_EXIT_CODES = {
@@ -229,16 +242,21 @@ def parse_contract_yaml(text: str) -> dict:
 # Schema validation (module-contract §1, verbatim field names)
 # ---------------------------------------------------------------------------
 
+def _join(path: str, key: str) -> str:
+    """Dotted field path without a leading dot at the document root."""
+    return f"{path}.{key}" if path else key
+
+
 def _require_keys(node, required, path, errs):
     for key in required:
         if key not in node:
-            errs.append(f"missing required field {path}.{key}")
+            errs.append(f"missing required field {_join(path, key)}")
 
 
 def _reject_unknown_keys(node, allowed, path, errs):
     for key in node:
         if key not in allowed:
-            errs.append(f"unknown key {path}.{key}")
+            errs.append(f"unknown key {_join(path, key)}")
 
 
 def _check_type(value, expected, path, errs):
@@ -255,6 +273,29 @@ def _check_type(value, expected, path, errs):
     return True
 
 
+def _check_contract_mount(value, path, errs, pattern, expected):
+    """Contract-declared mounts: absolute container paths, machine-owned.
+
+    Templates belong to the generated env, not the contract: ``{{`` is always
+    rejected; quotes/backslashes/whitespace are rejected (they can never be
+    embedded raw into the wiring's double-quoted volume strings).
+    """
+    if not isinstance(value, str):
+        return  # wrong-type is already reported by _check_type
+    if "{{" in value:
+        errs.append(
+            f"{path}: template expressions ({{) are not allowed in contract-declared "
+            "mounts (templates belong to the generated env)")
+        return
+    if BAD_MOUNT_CHARS_RE.search(value):
+        errs.append(
+            f"{path}: invalid character in mount path {value!r} "
+            "(quotes, backslashes and whitespace are not allowed)")
+        return
+    if not pattern.fullmatch(value):
+        errs.append(f"{path}: must be {expected}, got {value!r}")
+
+
 def validate_contract(doc, contract_path: str) -> dict:
     errs: list[str] = []
 
@@ -263,7 +304,8 @@ def validate_contract(doc, contract_path: str) -> dict:
 
     top_allowed = ["id", "version", "image", "capabilities", "risk", "resources", "contract", "probe"]
     if not isinstance(doc, dict):
-        err("top-level document must be a mapping")
+        print(f"contract: {contract_path}: top-level document must be a mapping",
+              file=sys.stderr)
         sys.exit(EXIT_CONTRACT_VIOLATION)
     _reject_unknown_keys(doc, top_allowed, "", errs)
     _require_keys(doc, top_allowed, "", errs)
@@ -277,12 +319,20 @@ def validate_contract(doc, contract_path: str) -> dict:
         errs.append("version must be >= 1")
     if _check_type(doc.get("image"), "string", "image", errs):
         image = doc["image"]
-        if "@sha256:" not in image:
+        repo, sep, digest = image.partition("@sha256:")
+        if sep == "":
             errs.append("image must be digest-pinned (<repo>@sha256:<digest>), never :tag")
-        elif PENDING_MARKER in image.split("@sha256:", 1)[1]:
-            pass  # PENDING digest is allowed at v0; emitted with the TODO comment
-        elif not DIGEST_RE.fullmatch(image):
-            errs.append("image digest must be 64 hex chars after @sha256:")
+        else:
+            if PENDING_MARKER not in digest and not DIGEST_HEX_RE.fullmatch(digest):
+                errs.append("image digest must be 64 hex chars after @sha256:")
+            if "{{" in image:
+                errs.append(
+                    "image: template expressions ({{) are not allowed in contract fields")
+            elif not IMAGE_REPO_RE.fullmatch(repo):
+                errs.append(
+                    f"image: invalid image reference {image!r}: expected "
+                    "registry/repo@sha256:<64hex> ([A-Za-z0-9._-] components, "
+                    "optional registry :port)")
 
     caps = doc.get("capabilities")
     if _check_type(caps, "map", "capabilities", errs):
@@ -350,6 +400,14 @@ def validate_contract(doc, contract_path: str) -> dict:
                 _require_keys(sub, sub_allowed, f"contract.{section}", errs)
                 for field in sub_allowed:
                     _check_type(sub.get(field), "string", f"contract.{section}.{field}", errs)
+        if _check_type(con.get("input"), "map", "contract.input", errs):
+            _check_contract_mount(
+                con["input"].get("mount"), "contract.input.mount", errs, INPUT_MOUNT_RE,
+                "an absolute container path with mode suffix (/dir/in:(ro|rw))")
+        if _check_type(con.get("output"), "map", "contract.output", errs):
+            _check_contract_mount(
+                con["output"].get("artifacts"), "contract.output.artifacts", errs,
+                OUTPUT_DIR_RE, "an absolute directory path ending in / (/dir/out/artifacts/)")
         codes = con.get("exit_codes")
         if _check_type(codes, "map", "contract.exit_codes", errs):
             got = {str(k): str(v) for k, v in codes.items()}
@@ -385,18 +443,18 @@ def validate_contract(doc, contract_path: str) -> dict:
 # Value parsers for quantities the wiring needs as numbers
 # ---------------------------------------------------------------------------
 
-def parse_duration_seconds(text: str) -> int:
+def parse_duration_seconds(text: str, path: str) -> int:
     m = re.fullmatch(r"(\d+)(ms|s|m|h)", text.strip())
     if not m:
-        raise SystemExit(f"contract: unparsable duration {text!r}")
+        raise ContractError(f"{path}: unparsable duration {text!r} (expected <n>(ms|s|m|h))")
     n = int(m.group(1))
     return {"ms": (n + 999) // 1000, "s": n, "m": n * 60, "h": n * 3600}[m.group(2)]
 
 
-def parse_bytes(text: str) -> int:
+def parse_bytes(text: str, path: str) -> int:
     m = re.fullmatch(r"(\d+)(B|Ki|Mi|Gi|Ti)?", text.strip())
     if not m:
-        raise SystemExit(f"contract: unparsable byte size {text!r}")
+        raise ContractError(f"{path}: unparsable byte size {text!r} (expected <n>(B|Ki|Mi|Gi|Ti))")
     factor = {"B": 1, None: 1, "Ki": 1024, "Mi": 1024**2, "Gi": 1024**3, "Ti": 1024**4}[m.group(2)]
     return int(m.group(1)) * factor
 
@@ -405,18 +463,26 @@ def parse_bytes(text: str) -> int:
 # Deterministic emitter (module-contract §2 shape)
 # ---------------------------------------------------------------------------
 
+def _dq(text: str) -> str:
+    """Escape for embedding inside a double-quoted YAML scalar (never raw-embed)."""
+    return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def render_wiring(c: dict) -> str:
     module_id = c["id"]
     version = c["version"]
     image = c["image"]
     pending = PENDING_MARKER in image.split("@sha256:", 1)[1] if "@sha256:" in image else False
-    wall_seconds = parse_duration_seconds(c["resources"]["wall"])
-    egress_budget = f"{c['resources']['egress']['reqs']},{parse_bytes(c['resources']['egress']['bytes'])}"
-    stall = parse_duration_seconds(c["contract"]["heartbeat"]["stall_after"])
-    probe_wall = parse_duration_seconds(c["probe"]["wall"])
+    wall_seconds = parse_duration_seconds(c["resources"]["wall"], "resources.wall")
+    egress_budget = (
+        f"{c['resources']['egress']['reqs']},"
+        f"{parse_bytes(c['resources']['egress']['bytes'], 'resources.egress.bytes')}")
+    stall = parse_duration_seconds(c["contract"]["heartbeat"]["stall_after"],
+                                   "contract.heartbeat.stall_after")
+    probe_wall = parse_duration_seconds(c["probe"]["wall"], "probe.wall")
     asserts = ", ".join(c["probe"]["assert"])
     in_mount = c["contract"]["input"]["mount"].split(":")[0]  # /job/in
-    out_dir = c["contract"]["output"]["artifacts"].rsplit("artifacts/", 1)[0]  # /job/out/
+    out_dir = posixpath.dirname(c["contract"]["output"]["artifacts"].rstrip("/"))  # /job/out
     out_mount = out_dir.rstrip("/")
 
     lines: list[str] = []
@@ -444,8 +510,8 @@ def render_wiring(c: dict) -> str:
     add('    TS_RUN_ID: "{{TS_RUN_ID}}"')
     add(f'    TS_BUDGET: "{{{{TS_BUDGET}}}}"      # proxy-side token bucket: {egress_budget}')
     add("  volumes:")
-    add(f'    - "{{{{jobdir}}}}/in:{in_mount}:ro"')
-    add(f'    - "{{{{jobdir}}}}/out:{out_mount}:rw"   # the only writable path')
+    add(f'    - "{{{{jobdir}}}}/in:{_dq(in_mount)}:ro"')
+    add(f'    - "{{{{jobdir}}}}/out:{_dq(out_mount)}:rw"   # the only writable path')
     add("  workdir: " + out_mount)
     add("")
     add("# --- parameters (every template variable above is defined here)")
@@ -559,7 +625,12 @@ def main(argv: list[str]) -> int:
         return EXIT_CONTRACT_VIOLATION
 
     try:
-        doc = validate_contract(parse_contract_yaml(contract_path.read_text(encoding="utf-8")), str(contract_path))
+        contract_text = contract_path.read_bytes().decode("utf-8")
+    except UnicodeDecodeError:
+        print(f"contract: {contract_path}: not utf-8", file=sys.stderr)
+        return EXIT_CONTRACT_VIOLATION
+    try:
+        doc = validate_contract(parse_contract_yaml(contract_text), str(contract_path))
         wiring = render_wiring(doc)
     except ContractError as e:
         print(f"contract: {contract_path}: {e}", file=sys.stderr)
