@@ -1,0 +1,14 @@
+- Gates on code you do not own are noise: attack the whole premise — staticcheck /
+  golangci findings on upstream code will never be fixed upstream, the fork just
+  learns to ignore them; is build+vet already the honest ceiling?
+- govulncheck value: we rarely bump upstream deps; stale vuln data on an unpinned
+  tree — theater or signal?
+- golangci-lint v2 linter sprawl: false-positive burden, config drift, determinism
+  across Go versions; the 2024-2026 history of that project's churn.
+- Path-scoped strictness: two-tier gating splits the codebase's mind and invites
+  gaming ("our code is clean, upstream's is exempt") — attack the tier idea.
+- YAML custom checks: homegrown schema linters rot fast; osmedeus upstream may add
+  its own validator — build vs wait; actionlint precedent actually argues for
+  waiting.
+- Solo-desk cost: every gate is another thing to keep green; which of these dies
+  first in practice?

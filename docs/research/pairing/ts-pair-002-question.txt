@@ -1,0 +1,32 @@
+You are researching for a solo security-engineering desk maintaining a FORK of a Go
+security workflow engine (Osmedeus v5, MIT, single upstream maintainer). House
+policy: ZERO in-tree Go patches — extensions go through documented registries (custom
+runners, step executors, functions, CLI), any in-tree patch must be ledgered and
+minimized so upstream merges stay cheap. Current gates on the fork: `go build ./...`
+and `go vet ./...` (both green on the full tree). The gates run mostly on UPSTREAM
+code we do not own; failures there are noise unless they block a build.
+
+QUESTION: what deterministic gate set should this Go fork carry in 2025-2026, in
+priority order? Cover and compare:
+1. staticcheck — which check classes to enable on a fork, determinism, runtime cost
+   on a ~50k-line tree.
+2. golangci-lint v2 — config philosophy for forks (enable on our paths, softer on
+   upstream?), SARIF output, determinism across versions, runtime cost.
+3. govulncheck — real value when the dep tree is upstream's and we rarely bump it?
+4. gosec vs semgrep for Go — FP profiles, is either worth a gate slot.
+5. Go fuzzing (go test -fuzz) with seed corpora as cheap regression tests for OUR
+   added code only.
+6. Path-scoped gating: how to enforce stricter gates on our own added Go files than
+   on upstream's (golangci path exclusions, separate module, or something else).
+7. The engine's YAML workflows (osmedeus modules/flows): what deterministic
+   validation exists upstream (`workflow validate`, fragment linting), what schema
+   validation approaches fit, what custom checks are worth writing (unsafe shell
+   interpolation of template variables, unapproved keys), and precedents
+   (actionlint-class tools for other workflow languages).
+8. Shell glue: shellcheck gate scope.
+9. Dev-machine policy: user-space installs vs dnf for these tools, version pinning.
+
+Deliver: (a) prioritized gate list — gate, tool, config sketch, cost, expected
+false-positive burden on upstream code; (b) what to add to the dev machine; (c) the
+3 weakest points of the whole plan. Verify current versions, maintenance status and
+licence of each tool where you can (2026-12 state). English.
