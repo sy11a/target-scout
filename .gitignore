@@ -85,3 +85,5 @@ src/**/bin/
 src/**/obj/
 tests/**/bin/
 tests/**/obj/
+tests/**/__pycache__/
+__pycache__/

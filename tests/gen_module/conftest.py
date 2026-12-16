@@ -26,6 +26,21 @@ def run_gen(contract_path: Path, extra_args=()):
     )
 
 
+@pytest.fixture(scope="session")
+def osmedeus_bin(tmp_path_factory):
+    """Build upstream osmedeus once per session into a scratch dir (not committed)."""
+    import shutil
+    if shutil.which("go") is None:
+        pytest.skip("go toolchain not available")
+    binary = tmp_path_factory.mktemp("osmedeus-bin") / "osmedeus-l2"
+    build = subprocess.run(
+        ["go", "build", "-o", str(binary), "./cmd/osmedeus"],
+        capture_output=True, text=True, cwd=str(REPO_ROOT), timeout=900,
+    )
+    assert build.returncode == 0, f"go build failed:\n{build.stderr}"
+    return binary
+
+
 @pytest.fixture
 def good_contract_text() -> str:
     return CONTRACT.read_text(encoding="utf-8")
