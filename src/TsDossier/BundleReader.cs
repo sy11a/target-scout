@@ -77,8 +77,11 @@ public static class BundleReader
         {
             manifestBytes = File.ReadAllBytes(manifestPath);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
+            // Permission errors raise UnauthorizedAccessException, which is NOT
+            // an IOException (L1 review round 3); same for the artifact/findings
+            // reads below. Both mean "the box handed us an unreadable file".
             report.Fatal = "manifest_unreadable";
             return report;
         }
@@ -383,10 +386,21 @@ public static class BundleReader
         }
 
         var declared = report.DeclaredArtifactShas;
-        var names = new DirectoryInfo(artifactsDir)
-            .EnumerateFileSystemInfos()
-            .OrderBy(static f => f.Name, StringComparer.Ordinal)
-            .ToList();
+        List<FileSystemInfo> names;
+        try
+        {
+            names = new DirectoryInfo(artifactsDir)
+                .EnumerateFileSystemInfos()
+                .OrderBy(static f => f.Name, StringComparer.Ordinal)
+                .ToList();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Enumeration is lazy: the permission fault surfaces here, not at
+            // Directory.Exists above. Whole-directory case → fatal (exit 2).
+            report.Fatal = "artifacts_unreadable";
+            return;
+        }
 
         // Pre-flight at the earliest enumeration point, BEFORE any byte is read:
         // findings.jsonl must also be a regular file. ReadAllBytes on a FIFO
@@ -422,7 +436,7 @@ public static class BundleReader
             {
                 bytes = File.ReadAllBytes(entry.FullName);
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 rej.Add(new Reject("unreadable_artifact", key));
                 continue;
@@ -466,7 +480,7 @@ public static class BundleReader
             {
                 findingsBytes = File.ReadAllBytes(findingsPath);
             }
-            catch (IOException)
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
                 report.Fatal = "bundle_missing_findings";
                 return;
@@ -502,7 +516,7 @@ public static class BundleReader
         {
             lines = File.ReadAllLines(findingsPath);
         }
-        catch (IOException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             report.Fatal = "bundle_missing_findings";
             return;
@@ -519,7 +533,15 @@ public static class BundleReader
             rej.Add(new Reject("count_mismatch", "$.counts.records"));
         }
 
-        var artifactBySha = report.Artifacts.ToDictionary(static a => a.Sha256, static a => a);
+        // Identical content in two artifact files is legal (one blob, two
+        // findings linking the same sha) — ToDictionary would throw
+        // ArgumentException on the duplicate key (L1 review round 3). Dedupe:
+        // both records resolve to the same ArtifactFile entry.
+        var artifactBySha = new Dictionary<string, ArtifactFile>();
+        foreach (var artifact in report.Artifacts)
+        {
+            artifactBySha.TryAdd(artifact.Sha256, artifact);
+        }
         for (var i = 0; i < lines.Length; i++)
         {
             var line = lines[i];

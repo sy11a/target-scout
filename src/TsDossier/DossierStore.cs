@@ -170,8 +170,20 @@ public static class DossierStore
                 }
                 else
                 {
-                    var data = File.ReadAllBytes(path);
-                    if (data.Length != bytes)
+                    byte[] data;
+                    try
+                    {
+                        data = File.ReadAllBytes(path);
+                    }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                    {
+                        // A blob that exists but cannot be read is a custody
+                        // failure, not a crash: report and keep auditing.
+                        data = [];
+                        problem = "unreadable";
+                    }
+
+                    if (problem is null && data.Length != bytes)
                     {
                         problem = "bytes";
                     }
