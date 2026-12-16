@@ -223,6 +223,21 @@ public static class DossierStore
             DefaultTimeout = CmdTimeoutSeconds,
         };
         conn.Open();
+
+        // WAL is persistent on the db file (spec §Dossier store: "WAL on"); re-setting
+        // it on every open is a no-op once applied. Must run outside any transaction,
+        // which holds here — Open() is only ever called before BeginTransaction.
+        using (var wal = Cmd(conn, "PRAGMA journal_mode=WAL"))
+        {
+            wal.ExecuteScalar();
+        }
+
+        // foreign_keys is per-connection, so it must be set on every open.
+        using (var fk = Cmd(conn, "PRAGMA foreign_keys=ON"))
+        {
+            fk.ExecuteNonQuery();
+        }
+
         return conn;
     }
 
