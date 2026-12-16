@@ -87,7 +87,7 @@
           {
             "name": "build",
             "command": [
-              "dotnet", "build", "src/TsDossier/TsDossier.csproj", "-v", "q"
+              "dotnet", "msbuild", "src/TsDossier/TsDossier.csproj", "-v", "q"
             ],
             "timeoutMinutes": 10
           },
