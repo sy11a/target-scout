@@ -1,0 +1,38 @@
+name: gates
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: checkout gatekit at pin
+        uses: actions/checkout@v4
+        with:
+          repository: sy11a/sy11a_gatekit
+          ref: ad0ec5804f805fe4b7071d639e8b02799daa4148
+          path: gatekit-tools
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+      - name: seam gate (fork discipline, D7)
+        run: |
+          PIN=$(cat docs/upstream-pin)
+          gatekit-tools/bin/gatekit seam --pin "$PIN" \
+            --ledger docs/upstream-patches.md --ours-dirs ours/
+      - name: all gates on everything added since the pin
+        run: |
+          PIN=$(cat docs/upstream-pin)
+          gatekit-tools/bin/gatekit all --base "$PIN"

@@ -41,6 +41,16 @@
             "name": "vet",
             "command": ["go", "vet", "./..."],
             "timeoutMinutes": 15
+          },
+          {
+            "name": "gatekit",
+            "command": [
+              "/home/admin/Repository_v2/sy11a_gatekit/bin/gatekit",
+              "all",
+              "--base",
+              "origin/main"
+            ],
+            "timeoutMinutes": 15
           }
         ],
         "onFail": "retryWriter"
