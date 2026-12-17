@@ -2,7 +2,7 @@
   <!-- Scoped to the TsDossier .NET projects only: the rest of this repo is the
        upstream Osmedeus Go fork and is never built by MSBuild, but the condition
        guarantees these properties can never leak onto any other project. -->
-  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'TsDossier' or '$(MSBuildProjectName)' == 'TsDossier.Tests'">
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'TsDossier' or '$(MSBuildProjectName)' == 'TsDossier.Tests' or '$(MSBuildProjectName)' == 'TsBoxBroker' or '$(MSBuildProjectName)' == 'TsBoxBroker.Tests'">
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <LangVersion>latest</LangVersion>
