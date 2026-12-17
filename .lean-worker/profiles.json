@@ -137,7 +137,10 @@
           {
             "name": "build",
             "command": [
-              "dotnet", "msbuild", "src/TsDossier/TsDossier.csproj", "-v", "q"
+              "dotnet", "msbuild",
+              "src/TsDossier/TsDossier.csproj",
+              "src/TsBoxBroker/TsBoxBroker.csproj",
+              "-v", "q"
             ],
             "timeoutMinutes": 10
           },
