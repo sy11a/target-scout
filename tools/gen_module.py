@@ -45,8 +45,12 @@ EXIT_OK = 0
 EXIT_CONTRACT_VIOLATION = 2
 EXIT_CHECK_MISMATCH = 1
 
-PENDING_MARKER = "PENDING"
 PENDING_COMMENT = "# TODO(L3): pin digest"
+# The only digest allowed besides 64 hex is the EXACT L3 pending marker
+# (PENDING or PENDING-L3). A substring test would let any digest containing
+# "PENDING" (e.g. "PENDING$(id);x") bypass the digest grammar and be written
+# raw into the image scalar.
+PENDING_DIGEST_RE = re.compile(r"^PENDING(-[A-Za-z0-9]+)?$")
 
 KEBAB_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 # image: registry/repo[@...], optional registry :port; no spaces/quotes/braces —
@@ -54,8 +58,10 @@ KEBAB_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 IMAGE_REPO_RE = re.compile(
     r"^[A-Za-z0-9][A-Za-z0-9._-]*(?::[0-9]+)?(?:/[A-Za-z0-9][A-Za-z0-9._-]*)+$")
 DIGEST_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
-# contract-declared mounts: absolute container paths, no templates/quotes/spaces
-INPUT_MOUNT_RE = re.compile(r"^/[A-Za-z0-9._][A-Za-z0-9._/-]*:(ro|rw)$")
+# contract-declared mounts: absolute container paths, no templates/quotes/spaces;
+# the input mount is read-only by definition (an rw suffix is a contract error,
+# never silently rewritten)
+INPUT_MOUNT_RE = re.compile(r"^/[A-Za-z0-9._][A-Za-z0-9._/-]*:ro$")
 OUTPUT_DIR_RE = re.compile(r"^/[A-Za-z0-9._][A-Za-z0-9._/-]*/$")
 BAD_MOUNT_CHARS_RE = re.compile(r"""[{}"\\\s]""")
 MOUNT_RE = re.compile(r"^[rw]:/.+")
@@ -296,6 +302,33 @@ def _check_contract_mount(value, path, errs, pattern, expected):
         errs.append(f"{path}: must be {expected}, got {value!r}")
 
 
+def _canonical_dir_error(path: str) -> str | None:
+    """Canonical absolute dir: no empty, '.' or '..' segments.
+
+    Degenerate paths are rejected, never normalized: '/artifacts/' derives an
+    empty workdir; '/job/../' mounts out:rw over the job root and covers the
+    read-only input mount.
+    """
+    segments = path.split("/")[1:]  # drop the leading '' of the absolute path
+    if "" in segments:
+        return "empty path segment ('//' or a trailing slash inside the path)"
+    if "." in segments or ".." in segments:
+        return "dot segments ('.'/'..') are not allowed; use a canonical absolute path"
+    return None
+
+
+def _fs_covers(entries: list, mode: str, mount: str) -> bool:
+    """True if a declared r:/w: entry is the mount itself or an ancestor dir."""
+    prefix = mode + ":"
+    for entry in entries:
+        if not isinstance(entry, str) or not entry.startswith(prefix):
+            continue
+        declared = entry[len(prefix):]
+        if declared == mount or mount.startswith(declared.rstrip("/") + "/"):
+            return True
+    return False
+
+
 def validate_contract(doc, contract_path: str) -> dict:
     errs: list[str] = []
 
@@ -323,8 +356,9 @@ def validate_contract(doc, contract_path: str) -> dict:
         if sep == "":
             errs.append("image must be digest-pinned (<repo>@sha256:<digest>), never :tag")
         else:
-            if PENDING_MARKER not in digest and not DIGEST_HEX_RE.fullmatch(digest):
-                errs.append("image digest must be 64 hex chars after @sha256:")
+            if not PENDING_DIGEST_RE.fullmatch(digest) and not DIGEST_HEX_RE.fullmatch(digest):
+                errs.append("image digest must be 64 hex chars after @sha256: "
+                            "(or the exact PENDING/PENDING-L3 marker)")
             if "{{" in image:
                 errs.append(
                     "image: template expressions ({{) are not allowed in contract fields")
@@ -403,11 +437,26 @@ def validate_contract(doc, contract_path: str) -> dict:
         if _check_type(con.get("input"), "map", "contract.input", errs):
             _check_contract_mount(
                 con["input"].get("mount"), "contract.input.mount", errs, INPUT_MOUNT_RE,
-                "an absolute container path with mode suffix (/dir/in:(ro|rw))")
+                "an absolute container path with read-only mode (/dir/in:ro)")
+            in_val = con["input"].get("mount")
+            if isinstance(in_val, str) and INPUT_MOUNT_RE.fullmatch(in_val):
+                problem = _canonical_dir_error(in_val.rsplit(":", 1)[0])
+                if problem:
+                    errs.append(f"contract.input.mount: {problem}")
         if _check_type(con.get("output"), "map", "contract.output", errs):
             _check_contract_mount(
                 con["output"].get("artifacts"), "contract.output.artifacts", errs,
                 OUTPUT_DIR_RE, "an absolute directory path ending in / (/dir/out/artifacts/)")
+            out_val = con["output"].get("artifacts")
+            if isinstance(out_val, str) and OUTPUT_DIR_RE.fullmatch(out_val):
+                out_path = out_val[:-1]
+                problem = _canonical_dir_error(out_path)
+                if problem:
+                    errs.append(f"contract.output.artifacts: {problem}")
+                elif "/" not in out_path[1:]:
+                    errs.append(
+                        "contract.output.artifacts: must live under a named parent "
+                        "directory (dirname must not be '/')")
         codes = con.get("exit_codes")
         if _check_type(codes, "map", "contract.exit_codes", errs):
             got = {str(k): str(v) for k, v in codes.items()}
@@ -420,8 +469,34 @@ def validate_contract(doc, contract_path: str) -> dict:
         if _check_type(hb, "map", "contract.heartbeat", errs):
             _reject_unknown_keys(hb, ["kind", "stall_after"], "contract.heartbeat", errs)
             _require_keys(hb, ["kind", "stall_after"], "contract.heartbeat", errs)
-            _check_type(hb.get("kind"), "string", "contract.heartbeat.kind", errs)
+            if _check_type(hb.get("kind"), "string", "contract.heartbeat.kind", errs):
+                if hb["kind"] != "proxy-activity":
+                    errs.append(
+                        "contract.heartbeat.kind must be proxy-activity "
+                        "(the only heartbeat kind in v0)")
             _check_type(hb.get("stall_after"), "string", "contract.heartbeat.stall_after", errs)
+
+    # Cross-check (untrusted-by-default): every contract mount must be covered
+    # by a declared capabilities.filesystem entry — nothing is mounted that the
+    # contract does not declare the box may touch. Mismatch = contract error.
+    fs_entries = caps.get("filesystem") if isinstance(caps, dict) else None
+    if isinstance(fs_entries, list) and isinstance(con, dict):
+        in_map = con.get("input")
+        out_map = con.get("output")
+        if isinstance(in_map, dict) and isinstance(in_map.get("mount"), str):
+            in_path = in_map["mount"].rsplit(":", 1)[0]
+            if not _fs_covers(fs_entries, "r", in_path):
+                errs.append(
+                    f"contract.input.mount: {in_path} is not covered by "
+                    f"capabilities.filesystem (need a declared r:{in_path})")
+        if isinstance(out_map, dict) and isinstance(out_map.get("artifacts"), str):
+            out_val = out_map["artifacts"]
+            out_path = out_val[:-1] if out_val.endswith("/") else out_val
+            if not _fs_covers(fs_entries, "w", out_path):
+                errs.append(
+                    f"contract.output.artifacts: {out_path} is not covered by "
+                    "capabilities.filesystem (need a declared w:"
+                    f"{out_path} or an ancestor w: directory)")
 
     probe = doc.get("probe")
     if _check_type(probe, "map", "probe", errs):
@@ -472,7 +547,8 @@ def render_wiring(c: dict) -> str:
     module_id = c["id"]
     version = c["version"]
     image = c["image"]
-    pending = PENDING_MARKER in image.split("@sha256:", 1)[1] if "@sha256:" in image else False
+    pending = ("@sha256:" in image
+               and PENDING_DIGEST_RE.fullmatch(image.split("@sha256:", 1)[1]) is not None)
     wall_seconds = parse_duration_seconds(c["resources"]["wall"], "resources.wall")
     egress_budget = (
         f"{c['resources']['egress']['reqs']},"

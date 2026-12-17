@@ -395,8 +395,9 @@ def test_volumes_exactly_ro_in_and_rw_out(good_gen):
 
 
 def test_volumes_follow_contract_mounts(tmp_path):
-    text = sub(sub(GOOD, "mount: /job/in:ro", "mount: /data/in:ro"),
-               "artifacts: /job/out/artifacts/", "artifacts: /data/out/artifacts/")
+    text = sub(sub(sub(GOOD, "mount: /job/in:ro", "mount: /data/in:ro"),
+                   "artifacts: /job/out/artifacts/", "artifacts: /data/out/artifacts/"),
+               "[r:/job/in, w:/job/out]", "[r:/data/in, w:/data/out]")
     result, c, out = gen_in(tmp_path, text)
     assert result.returncode == 0, result.stderr
     gen = out.read_text(encoding="utf-8")
@@ -406,11 +407,10 @@ def test_volumes_follow_contract_mounts(tmp_path):
 
 
 def test_input_mount_is_always_read_only(tmp_path):
+    """fix-round-2: an rw input mount is a contract error (was: silently emitted :ro)."""
     result, c, out = gen_in(tmp_path, sub(GOOD, "mount: /job/in:ro", "mount: /job/in:rw"))
-    assert result.returncode == 0, result.stderr
-    gen = out.read_text(encoding="utf-8")
-    assert '"{{jobdir}}/in:/job/in:ro"' in gen
-    assert "/job/in:rw" not in gen
+    assert_violation(result, c)
+    assert not out.exists()
 
 
 def test_pre_condition_wired_to_slotctl_function_step(good_gen):
@@ -536,12 +536,12 @@ def test_template_expression_in_mount_rejected(tmp_path, old, new):
 
 
 @pytest.mark.parametrize("old,new", [
-    ("    kind: proxy-activity", r'    kind: "a\nb: c # d"'),
     ("    - artifacts_nonempty", r'    - "x\ny: z"'),
 ])
 def test_comment_context_values_cannot_change_structure(tmp_path, good_gen, old, new):
-    """heartbeat.kind and probe.assert only reach comment lines: hostile
-    content there must not add, remove or alter any non-comment line."""
+    """probe.assert only reaches comment lines: hostile content there must
+    not add, remove or alter any non-comment line. (heartbeat.kind is now an
+    enum: see test_heartbeat_kind_outside_enum_rejected.)"""
     result, c, out = gen_in(tmp_path, sub(GOOD, old, new))
     assert result.returncode == 0, result.stderr
     code = lambda t: [l for l in t.splitlines() if not l.lstrip().startswith("#")]
@@ -583,3 +583,74 @@ def test_validate_passes_for_scratch_regeneration(osmedeus_bin, tmp_path):
                            capture_output=True, text=True, cwd=str(tmp_path), timeout=120)
     assert check.returncode == 0, f"stdout:\n{check.stdout}\nstderr:\n{check.stderr}"
     assert "passed all lint checks" in check.stdout, check.stdout
+
+
+# ---------------------------------------------------------------------------
+# 7. fix-round-2 cases: exact PENDING, degenerate mounts, fs cross-check,
+#    input rw, heartbeat enum
+# ---------------------------------------------------------------------------
+
+IMG = "registry.local/ts/httpx@sha256:PENDING-L3"
+FS = "[r:/job/in, w:/job/out]"
+
+
+@pytest.mark.parametrize("digest", [
+    "PENDING$(id);x", "PENDING: {x: y}", "PENDING'\"x", "PENDING x", "PENDING-",
+])
+def test_pending_digest_is_exact_match_not_substring(tmp_path, digest):
+    result, c, out = gen_in(tmp_path, sub(GOOD, IMG, f"registry.local/ts/httpx@sha256:{digest}"))
+    assert_violation(result, c)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("suffix", ["PENDING-L3", "PENDING-extra9", "PENDING"])
+def test_pending_digest_variants_still_emit_todo(tmp_path, suffix):
+    result, c, out = gen_in(tmp_path, sub(GOOD, IMG, f"registry.local/ts/httpx@sha256:{suffix}"))
+    assert result.returncode == 0, result.stderr
+    gen = out.read_text(encoding="utf-8")
+    assert "TODO" in gen and f"@sha256:{suffix}" in gen
+
+
+@pytest.mark.parametrize("artifacts", ["/artifacts/", "/job/../", "/job/./out/", "/job//out/"])
+def test_degenerate_artifacts_path_rejected(tmp_path, artifacts):
+    result, c, out = gen_in(tmp_path, sub(GOOD, "artifacts: /job/out/artifacts/", f"artifacts: {artifacts}"))
+    assert_violation(result, c)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("mount", ["/..:ro", "/job/in/:ro", "/job/../in:ro", "/:ro"])
+def test_degenerate_input_mount_rejected(tmp_path, mount):
+    result, c, out = gen_in(tmp_path, sub(GOOD, "mount: /job/in:ro", f"mount: {mount}"))
+    assert_violation(result, c)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("kind", ["cron", r'"a\nb: c # d"'])
+def test_heartbeat_kind_outside_enum_rejected(tmp_path, kind):
+    result, c, out = gen_in(tmp_path, sub(GOOD, "    kind: proxy-activity", f"    kind: {kind}"))
+    assert_violation(result, c)
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("fs", [
+    "[r:/other/in, w:/job/out]",   # input mount uncovered
+    "[r:/job/in, w:/other/out]",   # artifacts uncovered
+    "[r:/job/in]",                 # no writable path
+    "[w:/job/in, w:/job/out]",     # wrong mode for the input mount
+])
+def test_mounts_not_covered_by_capabilities_filesystem_rejected(tmp_path, fs):
+    result, c, out = gen_in(tmp_path, sub(GOOD, FS, fs))
+    assert_violation(result, c)
+    assert "capabilities.filesystem" in result.stderr
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("fs", [
+    FS,
+    "[r:/job/in, w:/job/out/artifacts]",  # exact artifacts dir
+    "[r:/job/in, w:/job]",                # ancestor w: directory
+])
+def test_mounts_covered_by_capabilities_filesystem_accepted(tmp_path, fs):
+    result, c, out = gen_in(tmp_path, sub(GOOD, FS, fs))
+    assert result.returncode == 0, result.stderr
+    assert out.exists()
