@@ -110,13 +110,20 @@ steps:
   # broker-owned verdict dir (/job/verdict is that dir's container-side
   # name; the module boxes are NEVER given this mount, so a box cannot
   # plant a symlink or FIFO on the verdict path). The out mount here is
-  # READ-ONLY and the step has no lane network — least privilege.
+  # READ-ONLY and the step runs with `network: none` — not merely off the
+  # lane but off EVERY network (single-egress law, review round 9: upstream
+  # adds --network only when the key is set, docker_runner.go:73,244, so an
+  # omitted key would silently land the container on the default bridge with
+  # DIRECT egress; an explicit key is therefore mandatory on every docker
+  # step). `none` instead of the lane because this step greps a local file —
+  # least privilege beats lane-uniformity in this one case.
   - name: block-signal-classifier
     type: remote-bash
     step_runner: docker
     timeout: 60   # r8 nit: bounded, so a planted FIFO cannot hang the run
     step_runner_config:
       image: registry.local/ts/httpx@sha256:PENDING-L3
+      network: none   # local grep only — see the single-egress note above
       volumes:
         - "{{ts_jobdir}}/out:/job/out:ro"
       workdir: /job/out

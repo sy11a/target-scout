@@ -134,11 +134,31 @@ def test_box_has_no_verdict_mount_only_job_out_is_writable(name):
     assert all(v.startswith("{{ts_jobdir}}/") for v in vols), vols
 
 
-def test_classifier_mounts_out_read_only_and_has_no_network():
+def test_every_docker_step_declares_an_explicit_network():
+    """Round-9 blocker: upstream adds --network only when set
+    (docker_runner.go:73,244), so a docker step without a `network` key lands
+    on the DEFAULT bridge with DIRECT egress — hard requirement 3 broken.
+    Every step_runner_config must therefore carry an explicit network; the
+    lane steps use the broker lane, the classifier (local grep only) uses
+    `none` — least privilege beats lane-uniformity in that one case."""
+    blocks = step_blocks(golden())
+    nets = {}
+    for name in RUNNER_STEPS:
+        cfg = blocks[name].split("    step_runner_config:\n", 1)[1].split("    command:", 1)[0]
+        m = re.search(r"^      network: (\S+)", cfg, re.M)
+        assert m, f"{name}: docker step without an explicit network key"
+        nets[name] = m.group(1)
+    assert nets["httpx-probe-run"] == "lane-net-{{TS_RUN_ID}}"
+    assert nets["run_retry_1"] == "lane-net-{{TS_RUN_ID}}"
+    assert nets["block-signal-classifier"] == "none"
+
+
+def test_classifier_mounts_out_read_only_and_runs_network_none():
     block = step_blocks(golden())["block-signal-classifier"]
     cfg = block.split("    step_runner_config:\n", 1)[1].split("    command:", 1)[0]
     assert '"{{ts_jobdir}}/out:/job/out:ro"' in cfg
-    assert "network:" not in cfg and "env:" not in cfg
+    assert re.search(r"^      network: none\b", cfg, re.M)
+    assert "env:" not in cfg
     # reads the CONTAINER path, not a host path
     assert "/job/out/runner.log" in block and "{{" not in block.split("    command:", 1)[1].split("\n", 1)[0]
 
