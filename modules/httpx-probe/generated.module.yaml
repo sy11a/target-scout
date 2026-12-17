@@ -61,7 +61,7 @@ steps:
   - name: httpx-probe-run
     type: bash
     log: "Running module via the lane proxy (targets from the ro /job/in file)"
-    pre_condition: '{{slotctl_status}} == "ok"'
+    pre_condition: '"{{slotctl_status}}" == "ok"'
     timeout: 900
     command: '/opt/ts/run-module httpx-probe'   # fixed entrypoint; reads its target list from /job/in
     exports:
@@ -73,7 +73,18 @@ steps:
     log: "Scanning run output for 'signal: block class=...' lines"
     command: 'grep -c "signal: block class=" "{{jobdir}}/out/runner.log" || true'
     exports:
-      block_class: "none"   # stub (L3): classifier verdict from the signal lines
+      block_class_raw: "none"   # stub (L3): RAW verdict from the signal lines (untrusted)
+
+  # whitelist guard (fix-round-5, review r6): the raw class value comes from
+  # module stdout, i.e. untrusted output. It is mapped to the fixed taxonomy
+  # (anything else -> "unknown") BEFORE it reaches any bash/log string, so the
+  # log_info lines and the park echo cannot carry untrusted text.
+  - name: block-class-guard
+    type: function
+    log: "Normalizing the raw block class to the fixed taxonomy"
+    function: 'log_info("block class passed the whitelist guard")'
+    exports:
+      block_class: '(function (raw) { var taxonomy = ["transport", "geo", "hard_403", "rate_limit", "js_challenge", "captcha", "poisoning", "shadow_ban", "auth_wall", "unknown"]; for (var i = 0; i < taxonomy.length; i++) { if (raw === taxonomy[i]) { return raw; } } return "unknown"; })("{{block_class_raw}}")'
 
   # decision routing: the module exit-code map -> goto/_end (upstream switch/case schema)
   - name: exit-code-routing
@@ -99,7 +110,7 @@ steps:
   - name: run_retry_1
     type: bash
     log: "Transient failure — attempt 2 of 2 (unrolled retry, no loop)"
-    pre_condition: '{{slotctl_status}} == "ok"'
+    pre_condition: '"{{slotctl_status}}" == "ok"'
     timeout: 900
     command: '/opt/ts/run-module httpx-probe'   # fixed entrypoint; reads its target list from /job/in
     exports:
@@ -128,7 +139,8 @@ steps:
   - name: park-blocked
     type: bash
     log: "Parking visit after block/budget/retry verdict"
-    # no target value in the echo: template values are not pasted into shell lines
+    # no target value in the echo; {{block_class}} is whitelist-guarded to the
+    # taxonomy by block-class-guard, so this line cannot carry untrusted text
     command: 'echo "park: run={{TS_RUN_ID}} class={{block_class}}"'
 
 # --- probe (canary) summary — enforced by the probe path, not this wiring

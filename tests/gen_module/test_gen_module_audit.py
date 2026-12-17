@@ -488,7 +488,7 @@ def test_pre_condition_wired_to_slotctl_function_step(good_gen):
     assert "function: 'slotctl_check(\"httpx-probe\")'" in check
     assert '      slotctl_status: "ok"' in check
     run = steps.split("  - name: httpx-probe-run\n", 1)[1].split("\n\n", 1)[0]
-    assert "    pre_condition: '{{slotctl_status}} == \"ok\"'" in run
+    assert "    pre_condition: '\"{{slotctl_status}}\" == \"ok\"'" in run
     assert "    timeout: 900\n" in run  # resources.wall 15m
     # fix-4: no {{Target}}; fixed entrypoint, targets come from the ro /job/in file
     assert "    command: '/opt/ts/run-module httpx-probe'" in run

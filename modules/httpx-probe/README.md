@@ -7,7 +7,7 @@ JSONL records plus content-addressed artifacts.
 
 ## What it may touch
 - Reads: `/job/in` (targets file, `targets.v1.json`, read-only mount).
-- Writes: `/job/out` only — `findings.jsonl`, `artifacts/`, `manifest.json`.
+- Writes: `/job/out` only — `findings.jsonl`, `artifacts/`.
 - Network: egress-only via `TS_LANE`; no ingress listeners, no identities,
   no exec, no browser, no raw sockets. `oob_callbacks` disabled.
 - Budget per run: 2000 requests / 50Mi egress, 1 cpu / 512Mi mem / 128 pids,
@@ -18,7 +18,7 @@ JSONL records plus content-addressed artifacts.
 |------|--------------|---------------------------------------------|
 | 0    | ok           | continue                                    |
 | 2    | bad_input    | fail the visit, record, continue the flow   |
-| 3    | transient    | retry with backoff (max 2)                  |
+| 3    | transient    | one bounded retry (unrolled step 2, no backoff); then park |
 | 4    | auth_required| identity broker queue                       |
 | 5    | blocked      | park + classifier / decision routing        |
 | 6    | budget       | park + classifier / decision routing        |
