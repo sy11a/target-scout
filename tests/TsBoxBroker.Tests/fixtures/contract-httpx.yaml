@@ -1,0 +1,33 @@
+# Synthetic module contract fixture (module-contract.md §1 shape).
+# Synthetic data only: fictional module id, registry.local digest, RFC 2606
+# paths — no target facts ever (D8).
+id: httpx-probe
+version: 1
+image: registry.local/ts/httpx@sha256:0000000000000000000000000000000000000000000000000000000000000000
+capabilities:
+  network: egress-only
+  filesystem: [r:/job/in, w:/job/out]
+  exec: false
+  browser: false
+  raw_sockets: false
+  identities: none
+risk:
+  mode: passive
+  invasive: false
+  destructive: false
+  oob_callbacks: disabled
+resources:
+  cpu: 1
+  mem: 512Mi
+  pids: 128
+  disk: 2Gi
+  wall: 30m
+  egress: { reqs: 5000, bytes: 200Mi }
+contract:
+  input: { schema: targets.v1.json, mount: /job/in:ro }
+  output: { findings: /job/out/findings.jsonl#finding.v1, artifacts: /job/out/artifacts/ }
+  exit_codes: { 0: ok, 2: bad_input, 3: transient, 6: budget }
+  heartbeat: { kind: proxy-activity, stall_after: 120s }
+probe:
+  max_targets: 5
+  wall: 120s
