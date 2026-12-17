@@ -21,6 +21,18 @@ Behavior:
     and the read-write tree (the emitted output mount + declared ``w:`` entries)
     must not overlap — any rw path containing a ro path (or vice versa,
     component-wise) is rejected as ``mounts: overlap``.
+  - runtime-filling law (review r8, module-contract §2): upstream fills
+    ``{{…}}`` templates ONLY in a step's ``step_runner_config``
+    (dispatcher.go:355), never in a module's top-level ``runner_config``
+    (runner.go:149 passes it through raw) — so the generator emits NO
+    top-level runner_config at all; every templated box value (network, env,
+    volumes) lives in the in-box steps' ``step_runner_config``. Hooks are
+    ``type: function`` (host-side; bash-stub hooks would run inside the
+    untrusted image). The jobdir is broker-issued (the provision hook exports
+    ``ts_jobdir``); no ``{{Output}}``/``{{jobdir}}`` template ever reaches a
+    bash or JS string. The block verdict is normalized HOST-SIDE from a sealed
+    stdout artifact under the broker-owned verdict dir; the box never receives
+    that mount and can therefore plant nothing on the verdict path.
   - image digest still the PENDING marker: emits wiring with a
     ``# TODO(L3): pin digest`` comment and exits 0 (CI fails on PENDING once
     L3 lands).
@@ -675,43 +687,52 @@ def _dq(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-# fix-round-6 (review r7): name of the file the classify step writes its verdict
-# into (inside the rw /job/out dir). The export then re-reads it, so the raw
-# value never needs to enter any template-filled source text.
-BLOCK_CLASS_VERDICT_FILE = "ts_block_class"
+# fix-round-7 (review r8): the block verdict path. The verdict no longer lives
+# in the box-writable /job/out dir at all (a box could plant a symlink there
+# and the host-side read_file would follow it — r8-B2a). The in-box classifier
+# only prints matching signal lines to stdout; upstream writes that captured
+# stdout HOST-SIDE to the std_file below, inside the broker-owned verdict dir
+# (container-side name /job/verdict; the module boxes are NEVER given this
+# mount). The host-side classify step then reads only that sealed artifact.
+SEALED_RAW_SIGNAL_FILE = "raw-signal.txt"
+VERDICT_DIR_NAME = "verdict"
 
 
-def _block_class_pattern() -> str:
-    """The case alternatives, built from the taxonomy constant (no 'unknown')."""
-    return "|".join(v for v in BLOCK_CLASS_TAXONOMY if v != "unknown")
+def _block_class_verdict_export() -> list[str]:
+    """Host-side JS normalization of the raw block-class value, as YAML lines.
 
-
-def _block_class_case_command(out_mount: str) -> str:
-    """Bash whitelist guard over the raw class value (env-delivered).
-
-    fix-round-6 (review r7): the previous round emitted the raw value into a JS
-    expression — `(function (raw){...})("{{block_class_raw}}")` — and upstream
-    fills templates BEFORE running the string as JS (dispatcher.go:206-217), so
-    a hostile stdout value could break out of the JS string and call
-    exec_cmd/bash on the orchestrator. The 7th injection.
-
-    Here the raw value travels ONLY through the env (docker --env assigns the
-    string literally as one argv element; no shell parsing touches it), and the
-    case compares it against the fixed taxonomy as DATA:
-      - a taxonomy match prints the matched value verbatim (still the enum),
-      - anything else (quotes, semicolons, newlines, metacharacters) falls to
-        the default branch and becomes "unknown".
-    The raw value never enters shell or JS source text. Built from the taxonomy
-    constant so generator and wiring cannot drift.
+    fix-round-7 (review r8, replacing the r7 bash-case/env shape): the raw
+    value comes from box stdout, i.e. untrusted output. It is read back from
+    the SEALED artifact (a file the orchestrator wrote host-side; the box has
+    no mount for that dir, so it cannot plant a symlink or FIFO on the path —
+    B2a), then handled purely as DATA inside the JS runtime: one regex
+    extraction of ``class=<token>``, exact membership against the fixed
+    taxonomy, anything else -> "unknown". The raw value never enters shell or
+    JS source text (templates in this expression are only the broker-issued
+    ``{{ts_jobdir}}``, a trusted host path — never the target-derived
+    ``{{Output}}``). Built from the taxonomy constant so generator and wiring
+    cannot drift.
     """
-    return (
-        'case "$TS_BLOCK_RAW" in\n'
-        f"  {_block_class_pattern()}) printf '%s\\n' \"$TS_BLOCK_RAW\" "
-        f"> {out_mount}/{BLOCK_CLASS_VERDICT_FILE} ;;\n"
-        "  *) printf 'unknown\\n' "
-        f"> {out_mount}/{BLOCK_CLASS_VERDICT_FILE} ;;\n"
-        "esac\n"
-    )
+    classes = [v for v in BLOCK_CLASS_TAXONOMY if v != "unknown"]
+    cs = ", ".join(f'"{c}"' for c in classes[:5])
+    cs2 = ", ".join(f'"{c}"' for c in classes[5:])
+    return [
+        "(function () {",
+        f'  var path = "{{{{ts_jobdir}}}}/{VERDICT_DIR_NAME}/{SEALED_RAW_SIGNAL_FILE}";',
+        '  var raw = file_exists(path) ? trim(String(read_file(path))) : "";',
+        "  var m = raw.match(/class=([a-z0-9_]+)/);",
+        f"  var cs = [{cs},",
+        f"          {cs2}];",
+        '  var verdict = "unknown";',
+        "  if (m) {",
+        "    for (var i = 0; i < cs.length; i++) {",
+        "      if (m[1] === cs[i]) { verdict = cs[i]; break; }",
+        "    }",
+        "  }",
+        '  log_info("block verdict (host-normalized): " + verdict);',
+        "  return verdict;",
+        "})()",
+    ]
 
 
 def render_wiring(c: dict) -> str:
@@ -747,26 +768,32 @@ def render_wiring(c: dict) -> str:
     add(f"description: TargetScout module {module_id} (risk.mode={c['risk']['mode']}, generated from contract v{version})")
     add("tags: targetscout, module, " + c["risk"]["mode"])
     add("")
-    add("# --- box wiring (contract capabilities/resources; enforced by the box broker + T1 proxy)")
-    add("runner: docker")
-    add("runner_config:")
-    add(f"  image: {image}")
-    add(f"  network: lane-net-{{{{TS_RUN_ID}}}}")
-    add("  env:")
-    add('    TS_LANE: "{{TS_LANE}}"        # the ONLY egress (mitmproxy lane)')
-    add('    TS_RUN_ID: "{{TS_RUN_ID}}"')
-    add(f'    TS_BUDGET: "{{{{TS_BUDGET}}}}"      # proxy-side token bucket: {egress_budget}')
-    add("  volumes:")
-    add(f'    - "{{{{jobdir}}}}/in:{_dq(in_mount)}:ro"')
-    add(f'    - "{{{{jobdir}}}}/out:{_dq(out_mount)}:rw"   # the only writable path')
-    add("  workdir: " + out_mount)
+    add("# --- box wiring — runtime-filling law (review r8, module-contract §2) ---")
+    add("# Upstream fills template expressions ONLY in a step's step_runner_config")
+    add("# (dispatcher.go:355); a module's top-level runner_config is passed through")
+    add("# RAW (runner.go:149), so the previous top-level block produced literal")
+    add("# `--network lane-net-<TS_RUN_ID>` / `-v <jobdir>/in:...` argv elements")
+    add("# and every docker step failed. The top-level runner_config (and the")
+    add("# top-level runner selection) is therefore NOT emitted: every templated box")
+    add("# value (network, env, volumes) lives in the in-box steps' step_runner_config")
+    add("# below. In-box steps use type: remote-bash + step_runner: docker because")
+    add("# the plain bash executor ignores step_runner_config (upstream bash_executor")
+    add("# reads only the command fields); remote-bash is the documented per-step")
+    add("# runner channel (HACKING.md). Host-side steps (hooks, slotctl, classify,")
+    add("# park) run with the default local runner. Contract capabilities/resources")
+    add("# remain enforced by the box broker + T1 proxy, not by this file.")
     add("")
-    add("# --- parameters (every template variable above is defined here)")
-    add("# No Target param: targets arrive via the ro /job/in file, never as a")
-    add("# template argument (a target value pasted into a shell line is injection).")
+    add("# --- parameters (the template variables referenced by step_runner_config)")
+    add("# No Target param and no jobdir param: targets arrive via the ro /job/in")
+    add("# file (a target value pasted into a shell line is injection), and the")
+    add("# jobdir is broker-issued — the boxbroker-provision hook exports ts_jobdir")
+    add("# (r8-B2b: the target-derived Output workspace name never enters shell source;")
+    add("# sanitizeTargetSpace leaves $() and backticks alive, executor.go:532).")
     add("params:")
-    add(f"  - name: jobdir")
-    add('    default: "{{Output}}/' + module_id + '"')
+    add(f"  - name: ts_jobdir")
+    add(f'    default: "/opt/ts/jobs/{module_id}"   # fallback default; the boxbroker-provision')
+    add("    # hook export OVERRIDES this with the broker-issued path at runtime")
+    add("    # (params and exports share the variable map; the later export wins)")
     add("  - name: TS_RUN_ID")
     add("    generator: uuid()")
     add("  - name: TS_LANE")
@@ -774,16 +801,25 @@ def render_wiring(c: dict) -> str:
     add("  - name: TS_BUDGET")
     add(f'    default: "{egress_budget}"')
     add("")
-    add("# --- hooks: box broker provisions the lane BEFORE, tears down AFTER (ADR 0011 seam)")
+    add("# --- hooks: box broker provisions the lane BEFORE, tears down AFTER.")
+    add("# r8-B1: hooks are type: function — HOST-SIDE steps that never enter the")
+    add("# box (bash-stub hooks would run inside the untrusted image BEFORE the")
+    add("# lane exists). L3 seam: the .NET desk daemon over the 0700 unix socket")
+    add("# (ADR 0011 pattern) — our Go stays zero (D7). Provision issues the")
+    add("# broker-owned jobdir + verdict dirs and exports ts_jobdir (a trusted")
+    add("# broker value; the in-box step_runner_config blocks reference it via")
+    add("# {{ts_jobdir}}, which upstream fills there).")
     add("hooks:")
     add("  pre_scan_steps:")
     add("    - name: boxbroker-provision")
-    add("      type: bash")
-    add(f"      command: '/opt/ts/boxbroker provision {module_id}'   # stub (L3): .NET desk daemon over the 0700 unix socket")
+    add("      type: function")
+    add(f"      function: 'boxbroker_provision(\"{module_id}\")'   # stub (L3): .NET desk daemon over the 0700 unix socket")
+    add("      exports:")
+    add(f'        ts_jobdir: "/opt/ts/jobs/{module_id}"   # stub (L3): broker-issued absolute jobdir (host path)')
     add("  post_scan_steps:")
     add("    - name: boxbroker-teardown")
-    add("      type: bash")
-    add(f"      command: '/opt/ts/boxbroker teardown {module_id}'   # stub (L3)")
+    add("      type: function")
+    add(f"      function: 'boxbroker_teardown(\"{module_id}\")'   # stub (L3)")
     add("")
     add("# --- steps")
     add("steps:")
@@ -796,56 +832,78 @@ def render_wiring(c: dict) -> str:
     add('      slotctl_status: "ok"   # literal fallback; the real function exports the verdict')
     add("")
     add(f"  # heartbeat: {c['contract']['heartbeat']['kind']}, stall_after {c['contract']['heartbeat']['stall_after']} ({stall}s)")
+    add("  # r8-B1/B2b: ALL templated values live in step_runner_config (they fill")
+    add("  # there); the command line carries no template at all — in-box paths are")
+    add("  # the fixed container paths, and the broker's host jobdir arrives only as")
+    add("  # the TS_JOBDIR env value below. (No extra_args: upstream RunnerConfig has")
+    add("  # no such field and unknown YAML keys are silently dropped by the non-strict")
+    add("  # unmarshal — the broker injects its flags at provision time, L3.)")
     add("  - name: " + module_id + "-run")
-    add("    type: bash")
+    add("    type: remote-bash")
+    add("    step_runner: docker")
     add('    log: "Running module via the lane proxy (targets from the ro /job/in file)"')
     # fix-round-5 (review r6): the template VALUE is quoted inside the JS
     # comparison — unquoted, `{{slotctl_status}}` renders to a bare identifier
     # and eval raises ReferenceError, failing the step forever (module-contract §2).
     add("    pre_condition: '\"{{slotctl_status}}\" == \"ok\"'")
     add(f"    timeout: {wall_seconds}")
+    add("    step_runner_config:")
+    add(f"      image: {image}")
+    add("      network: lane-net-{{TS_RUN_ID}}   # per-run lane network (provisioned by the box broker)")
+    add("      env:")
+    add('        TS_LANE: "{{TS_LANE}}"        # the ONLY egress (mitmproxy lane)')
+    add('        TS_RUN_ID: "{{TS_RUN_ID}}"')
+    add('        TS_JOBDIR: "{{ts_jobdir}}"    # broker-set absolute path (provision export), never an Output-derived template')
+    add(f'        TS_BUDGET: "{{{{TS_BUDGET}}}}"      # proxy-side token bucket: {egress_budget}')
+    add("      volumes:")
+    add(f'        - "{{{{ts_jobdir}}}}/in:{_dq(in_mount)}:ro"')
+    add(f'        - "{{{{ts_jobdir}}}}/out:{_dq(out_mount)}:rw"   # the box\'s only writable path')
+    add("      workdir: " + out_mount)
     add(f"    command: '/opt/ts/run-module {module_id}'   # fixed entrypoint; reads its target list from /job/in")
     add("    exports:")
     add('      module_exit_code: "0"   # stub (L3): wired to the run-module exit code')
     add("")
-    add("  # block signals refine routing; exit codes decide it (contract.md §1)")
+    add("  # block signals refine routing; exit codes decide it (contract.md §1).")
+    add("  # The grep runs IN-BOX (docker step_runner_config) and reads the")
+    add("  # box-produced log at the CONTAINER path /job/out/runner.log (r8: the old")
+    add("  # host-side path never existed inside the box, and || true hid the miss).")
+    add("  # Matching signal lines go to this step's stdout; upstream writes that")
+    add("  # captured stdout HOST-SIDE to std_file below, sealing it into the")
+    add("  # broker-owned verdict dir (/job/verdict is that dir's container-side")
+    add("  # name; the module boxes are NEVER given this mount, so a box cannot")
+    add("  # plant a symlink or FIFO on the verdict path). The out mount here is")
+    add("  # READ-ONLY and the step has no lane network — least privilege.")
     add("  - name: block-signal-classifier")
-    add("    type: bash")
-    add('    log: "Scanning run output for \'signal: block class=...\' lines"')
-    add("    command: 'grep -c \"signal: block class=\" \"{{jobdir}}/out/runner.log\" || true'")
-    add("    exports:")
-    add('      block_class_raw: "none"   # stub (L3): RAW verdict from the signal lines (untrusted)')
-    add("")
-    add("  # taxonomy guard (fix-round-6, review r7): the RAW class value comes from")
-    add("  # module stdout, i.e. untrusted output, and must never enter shell or JS")
-    add("  # source text (upstream fills templates BEFORE executing the step, so a")
-    add("  # raw value inside a JS/bash string is code execution — the r7 blocker).")
-    add("  # It travels ONLY as an env value: docker --env assigns the string")
-    add("  # literally and no shell parsing touches it; the bash case below matches")
-    add("  # it against the fixed taxonomy as data (anything else -> \"unknown\").")
-    add("  # The step is remote-bash because the plain bash executor ignores")
-    add("  # step_runner_config (upstream bash_executor reads only command fields);")
-    add("  # remote-bash is the documented per-step env channel (HACKING.md).")
-    add("  # The verdict is written to the rw out dir and re-read by the export, so")
-    add("  # everything downstream (the log_info lines, the park echo) sees ONLY the")
-    add("  # normalized enum — never the raw value.")
-    add("  - name: classify-block")
     add("    type: remote-bash")
     add("    step_runner: docker")
+    add("    timeout: 60   # r8 nit: bounded, so a planted FIFO cannot hang the run")
     add("    step_runner_config:")
     add(f"      image: {image}")
-    add(f"      network: lane-net-{{{{TS_RUN_ID}}}}")
     add("      volumes:")
-    add(f'        - "{{{{jobdir}}}}/in:{_dq(in_mount)}:ro"')
-    add(f'        - "{{{{jobdir}}}}/out:{_dq(out_mount)}:rw"')
-    add("      workdir: " + out_mount)
-    add("      env:")
-    add('        TS_BLOCK_RAW: "{{block_class_raw}}"   # untrusted; env-delivered ONLY')
-    add("    command: |")
-    for cmd_line in _block_class_case_command(out_mount).splitlines():
-        add("      " + cmd_line)
+    add(f'        - "{{{{ts_jobdir}}}}/out:{_dq(out_mount)}:ro"')
+    add("      workdir: /job/out")
+    add("    command: 'grep -h \"signal: block class=\" /job/out/runner.log || true'")
+    add('    std_file: "{{ts_jobdir}}/' + f"{VERDICT_DIR_NAME}/{SEALED_RAW_SIGNAL_FILE}"
+        '"   # sealed HOST-side by the orchestrator')
+    add("")
+    add("  # verdict normalization (r8-B2a/B2b): a HOST-side function step — it never")
+    add("  # enters the box. It reads ONLY the sealed raw-signal artifact (written by")
+    add("  # the orchestrator from the in-box classifier's captured stdout) under the")
+    add("  # broker-owned verdict dir, a path the box cannot influence. The raw")
+    add("  # stdout value is handled purely as DATA inside the JS runtime: one regex")
+    add("  # extraction of class=<token>, exact membership against the fixed taxonomy,")
+    add("  # anything else -> \"unknown\" — it never enters shell or JS source text.")
+    add("  # No verdict file is written anywhere the box can reach: the normalized")
+    add("  # enum travels only in the orchestrator's export variable ({{block_class}}).")
+    add("  - name: classify-block")
+    add("    type: function")
+    add("    timeout: 60   # r8 nit: bounded (the box cannot plant a FIFO here, belt and braces)")
+    add('    log: "Normalizing block verdict host-side from the sealed raw-signal artifact"')
+    add("    function: 'log_info(\"classify-block: verdict normalization over the sealed artifact (host-side)\")'")
     add("    exports:")
-    add(f"      block_class: 'trim(read_file(\"{{{{jobdir}}}}/out/{BLOCK_CLASS_VERDICT_FILE}\"))'")
+    add("      block_class: |-")
+    for js_line in _block_class_verdict_export():
+        add("        " + js_line)
     add("")
     add("  # decision routing: the module exit-code map -> goto/_end (upstream switch/case schema)")
     add("  # L3 seam (not wired yet): when module_exit_code is wired to a real")
@@ -874,10 +932,23 @@ def render_wiring(c: dict) -> str:
     add("  # goto: upstream goto has no loop guard, so retry<->park gotos could loop forever.")
     add("  # A second exit 3 parks the visit — max 2 attempts total, then stop.")
     add("  - name: run_retry_1")
-    add("    type: bash")
+    add("    type: remote-bash")
+    add("    step_runner: docker")
     add('    log: "Transient failure — attempt 2 of 2 (unrolled retry, no loop)"')
     add("    pre_condition: '\"{{slotctl_status}}\" == \"ok\"'")
     add(f"    timeout: {wall_seconds}")
+    add("    step_runner_config:")
+    add(f"      image: {image}")
+    add("      network: lane-net-{{TS_RUN_ID}}   # per-run lane network (provisioned by the box broker)")
+    add("      env:")
+    add('        TS_LANE: "{{TS_LANE}}"        # the ONLY egress (mitmproxy lane)')
+    add('        TS_RUN_ID: "{{TS_RUN_ID}}"')
+    add('        TS_JOBDIR: "{{ts_jobdir}}"    # broker-set absolute path (provision export), never an Output-derived template')
+    add(f'        TS_BUDGET: "{{{{TS_BUDGET}}}}"      # proxy-side token bucket: {egress_budget}')
+    add("      volumes:")
+    add(f'        - "{{{{ts_jobdir}}}}/in:{_dq(in_mount)}:ro"')
+    add(f'        - "{{{{ts_jobdir}}}}/out:{_dq(out_mount)}:rw"   # the box\'s only writable path')
+    add("      workdir: " + out_mount)
     add(f"    command: '/opt/ts/run-module {module_id}'   # fixed entrypoint; reads its target list from /job/in")
     add("    exports:")
     add('      module_exit_code: "0"   # stub (L3): wired to the run-module exit code')
@@ -905,10 +976,10 @@ def render_wiring(c: dict) -> str:
     add("  - name: park-blocked")
     add("    type: bash")
     add('    log: "Parking visit after block/budget/retry verdict"')
-    add('    # no target value in the echo; {{block_class}} is the normalized enum')
-    add("    # written by classify-block (the RAW stdout value only ever travels via")
-    add("    # env into that step, never into source text), so this line cannot carry")
-    add("    # untrusted text")
+    add("    # no target value and no jobdir in the echo; {{block_class}} is the")
+    add("    # normalized enum produced HOST-side by classify-block from the sealed")
+    add("    # raw-signal artifact (the RAW stdout value never enters any source")
+    add("    # text), so this line cannot carry untrusted text")
     add("    command: 'echo \"park: run={{TS_RUN_ID}} class={{block_class}}\"'")
     add("")
     add("# --- probe (canary) summary — enforced by the probe path, not this wiring")

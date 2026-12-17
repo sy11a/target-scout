@@ -290,7 +290,7 @@ def test_real_digest_has_no_todo_and_exit0(tmp_path):
     assert result.returncode == 0, result.stderr
     gen = out.read_text(encoding="utf-8")
     assert "TODO" not in gen and "PENDING" not in gen
-    assert f"\n  image: {image}\n" in gen
+    assert f"\n      image: {image}\n" in gen
 
 
 # ---------------------------------------------------------------------------
@@ -430,33 +430,40 @@ def test_routing_unrolled_no_backward_goto_park_terminal(good_gen):
 def test_hooks_pre_before_post_before_steps(good_gen):
     gen, _ = good_gen
     pos = [gen.index(s) for s in (
-        "\nhooks:\n", "  pre_scan_steps:\n", "boxbroker provision httpx-probe",
-        "  post_scan_steps:\n", "boxbroker teardown httpx-probe")]
+        "\nhooks:\n", "  pre_scan_steps:\n", 'boxbroker_provision("httpx-probe")',
+        "  post_scan_steps:\n", 'boxbroker_teardown("httpx-probe")')]
     assert pos == sorted(pos)
     assert re.search(r"^steps:$", gen, re.M).start() > pos[-1]
     assert gen.count("name: boxbroker-provision") == 1
     assert gen.count("name: boxbroker-teardown") == 1
 
 
-def test_env_triple_inside_runner_config_before_volumes(good_gen):
+def _run_cfg(gen):
+    """step_runner_config block of the main run step."""
+    run = steps_section(gen).split("  - name: httpx-probe-run\n", 1)[1].split("\n\n", 1)[0]
+    return run.split("    step_runner_config:\n", 1)[1].split("    command:", 1)[0]
+
+
+def test_env_quartet_inside_step_runner_config_before_volumes(good_gen):
     gen, _ = good_gen
-    pos = [gen.index(s) for s in (
-        "\nrunner_config:\n", "  env:\n", '    TS_LANE: "{{TS_LANE}}"',
-        '    TS_RUN_ID: "{{TS_RUN_ID}}"', '    TS_BUDGET: "{{TS_BUDGET}}"', "  volumes:\n")]
+    cfg = _run_cfg(gen)
+    pos = [cfg.index(s) for s in (
+        "      network: lane-net-{{TS_RUN_ID}}", "      env:\n", '        TS_LANE: "{{TS_LANE}}"',
+        '        TS_RUN_ID: "{{TS_RUN_ID}}"', '        TS_JOBDIR: "{{ts_jobdir}}"',
+        '        TS_BUDGET: "{{TS_BUDGET}}"', "      volumes:\n")]
     assert pos == sorted(pos)
-    assert "  network: lane-net-{{TS_RUN_ID}}\n" in gen
-    assert "\n  image: registry.local/ts/httpx@sha256:PENDING-L3\n" in gen
-    # every env var has a parameter definition (ts budget = reqs,bytes)
+    assert "      image: registry.local/ts/httpx@sha256:PENDING-L3\n" in cfg
+    # every templated variable has a parameter definition (ts budget = reqs,bytes)
     assert '    default: "2000,52428800"' in gen
-    for name in ("TS_LANE", "TS_RUN_ID", "TS_BUDGET"):
+    for name in ("TS_LANE", "TS_RUN_ID", "TS_BUDGET", "ts_jobdir"):
         assert f"  - name: {name}\n" in gen
 
 
 def test_volumes_exactly_ro_in_and_rw_out(good_gen):
     gen, _ = good_gen
-    section = gen.split("  volumes:\n", 1)[1].split("  workdir:", 1)[0]
-    assert re.findall(r'^    - "([^"]*)"', section, re.M) == [
-        "{{jobdir}}/in:/job/in:ro", "{{jobdir}}/out:/job/out:rw"]
+    section = _run_cfg(gen).split("      volumes:\n", 1)[1].split("      workdir:", 1)[0]
+    assert re.findall(r'^        - "([^"]*)"', section, re.M) == [
+        "{{ts_jobdir}}/in:/job/in:ro", "{{ts_jobdir}}/out:/job/out:rw"]
 
 
 def test_volumes_follow_contract_mounts(tmp_path):
@@ -466,9 +473,9 @@ def test_volumes_follow_contract_mounts(tmp_path):
     result, c, out = gen_in(tmp_path, text)
     assert result.returncode == 0, result.stderr
     gen = out.read_text(encoding="utf-8")
-    assert '"{{jobdir}}/in:/data/in:ro"' in gen
-    assert '"{{jobdir}}/out:/data/out:rw"' in gen
-    assert "  workdir: /data/out\n" in gen
+    assert '"{{ts_jobdir}}/in:/data/in:ro"' in gen
+    assert '"{{ts_jobdir}}/out:/data/out:rw"' in gen
+    assert "      workdir: /data/out\n" in gen
 
 
 def test_input_mount_is_always_read_only(tmp_path):
@@ -580,7 +587,7 @@ def test_hostile_image_rejected_or_json_quoted(tmp_path, hostile):
         return
     assert result.returncode == 0, result.stderr
     assert "{{" not in hostile, "template expression in contract data must be rejected"
-    value = re.search(r"^  image: (.*)$", out.read_text(encoding="utf-8"), re.M).group(1)
+    value = re.search(r"^      image: (.*)$", out.read_text(encoding="utf-8"), re.M).group(1)
     assert value.startswith('"'), f"unquoted hostile scalar emitted: {value!r}"
     assert json.loads(value) == hostile
 
@@ -654,11 +661,10 @@ def test_validate_passes_for_scratch_regeneration(osmedeus_bin, tmp_path):
     check = subprocess.run([str(osmedeus_bin), "workflow", "validate", str(out)],
                            capture_output=True, text=True, cwd=str(tmp_path), timeout=120)
     assert check.returncode == 0, f"stdout:\n{check.stdout}\nstderr:\n{check.stderr}"
-    # fix-6: block_class_raw is consumed only via step_runner_config.env, invisible
-    # to the linter -> one known unused-variable info; no errors/warnings allowed.
-    assert "0 error(s)" in check.stdout and "0 warning(s)" in check.stdout, check.stdout
-    assert all("block_class_raw" in l for l in check.stdout.splitlines()
-               if "[unused-variable]" in l), check.stdout
+    # fix-7: clean lint output is "passed all lint checks" ("N error(s)" only
+    # prints when findings exist).
+    assert "passed all lint checks" in check.stdout, check.stdout
+    assert "[unused-variable]" not in check.stdout, check.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -754,9 +760,10 @@ def test_rw_mount_always_declared_on_job_out(tmp_path):
     result, c, out = gen_in(tmp_path, sub(GOOD, FS, "[r:/job/in, w:/job/out]"))
     assert result.returncode == 0, result.stderr
     gen = out.read_text(encoding="utf-8")
-    assert '"{{jobdir}}/out:/job/out:rw"' in gen
-    # exactly one rw volume entry (comments may mention the word)
-    assert len(re.findall(r'^\s*- "[^"]*:rw"\s*$', gen, re.M)) == 1
+    assert '"{{ts_jobdir}}/out:/job/out:rw"' in gen
+    # exactly two rw entries (run + unrolled retry, identical); the classifier
+    # mounts out read-only (comments may mention the word)
+    assert len(re.findall(r'^\s*- "[^"]*:rw"\s*$', gen, re.M)) == 2
 
 
 def test_golden_and_fresh_generation_have_no_target_template(good_gen):

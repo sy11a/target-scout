@@ -8,6 +8,7 @@ Covers (docs/specs/module-pack-l2.md §Tests):
   - integration: osmedeus workflow validate (skipped when `go` is absent).
 """
 
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -32,8 +33,8 @@ def test_generation_succeeds_and_structures_present(repo_copy):
     # lane env triple
     assert "TS_LANE:" in generated and "TS_RUN_ID:" in generated and "TS_BUDGET:" in generated
     # volumes from contract mounts: in read-only, out read-write
-    assert "{{jobdir}}/in:/job/in:ro" in generated
-    assert "{{jobdir}}/out:/job/out:rw" in generated
+    assert "{{ts_jobdir}}/in:/job/in:ro" in generated
+    assert "{{ts_jobdir}}/out:/job/out:rw" in generated
     # pre_condition wired to the slotctl_check function step
     assert "slotctl-check" in generated and "slotctl_check(" in generated
     assert 'pre_condition:' in generated and "slotctl_status" in generated
@@ -51,7 +52,9 @@ def test_generation_succeeds_and_structures_present(repo_copy):
     # upstream workflow shape
     assert "kind: module" in generated
     assert f"name: httpx-probe" in generated
-    assert "runner: docker" in generated and "runner_config:" in generated
+    # runtime-filling law (r8): per-step docker runner, NO top-level runner/runner_config
+    assert "step_runner: docker" in generated and "step_runner_config:" in generated
+    assert not re.search(r"^runner(_config)?:", generated, re.M)
 
 
 def test_pending_digest_emits_todo_comment_and_exit_zero(repo_copy):
@@ -213,8 +216,7 @@ def test_osmedeus_workflow_validate_passes(tmp_path, repo_copy):
         f"workflow validate failed (rc={check.returncode}):\n"
         f"stdout:\n{check.stdout}\nstderr:\n{check.stderr}"
     )
-    # fix-6: block_class_raw is consumed only via step_runner_config.env, invisible
-    # to the linter -> one known unused-variable info; no errors/warnings allowed.
-    assert "0 error(s)" in check.stdout and "0 warning(s)" in check.stdout, check.stdout
-    assert all("block_class_raw" in l for l in check.stdout.splitlines()
-               if "[unused-variable]" in l), check.stdout
+    # fix-7: ts_jobdir is a params default, so the linter sees every variable.
+    # Clean output is "passed all lint checks" ("N error(s)" only prints on findings).
+    assert "passed all lint checks" in check.stdout, check.stdout
+    assert "[unused-variable]" not in check.stdout, check.stdout

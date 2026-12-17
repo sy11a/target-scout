@@ -9,26 +9,32 @@ name: httpx-probe
 description: TargetScout module httpx-probe (risk.mode=passive, generated from contract v1)
 tags: targetscout, module, passive
 
-# --- box wiring (contract capabilities/resources; enforced by the box broker + T1 proxy)
-runner: docker
-runner_config:
-  image: registry.local/ts/httpx@sha256:PENDING-L3
-  network: lane-net-{{TS_RUN_ID}}
-  env:
-    TS_LANE: "{{TS_LANE}}"        # the ONLY egress (mitmproxy lane)
-    TS_RUN_ID: "{{TS_RUN_ID}}"
-    TS_BUDGET: "{{TS_BUDGET}}"      # proxy-side token bucket: 2000,52428800
-  volumes:
-    - "{{jobdir}}/in:/job/in:ro"
-    - "{{jobdir}}/out:/job/out:rw"   # the only writable path
-  workdir: /job/out
+# --- box wiring — runtime-filling law (review r8, module-contract §2) ---
+# Upstream fills template expressions ONLY in a step's step_runner_config
+# (dispatcher.go:355); a module's top-level runner_config is passed through
+# RAW (runner.go:149), so the previous top-level block produced literal
+# `--network lane-net-<TS_RUN_ID>` / `-v <jobdir>/in:...` argv elements
+# and every docker step failed. The top-level runner_config (and the
+# top-level runner selection) is therefore NOT emitted: every templated box
+# value (network, env, volumes) lives in the in-box steps' step_runner_config
+# below. In-box steps use type: remote-bash + step_runner: docker because
+# the plain bash executor ignores step_runner_config (upstream bash_executor
+# reads only the command fields); remote-bash is the documented per-step
+# runner channel (HACKING.md). Host-side steps (hooks, slotctl, classify,
+# park) run with the default local runner. Contract capabilities/resources
+# remain enforced by the box broker + T1 proxy, not by this file.
 
-# --- parameters (every template variable above is defined here)
-# No Target param: targets arrive via the ro /job/in file, never as a
-# template argument (a target value pasted into a shell line is injection).
+# --- parameters (the template variables referenced by step_runner_config)
+# No Target param and no jobdir param: targets arrive via the ro /job/in
+# file (a target value pasted into a shell line is injection), and the
+# jobdir is broker-issued — the boxbroker-provision hook exports ts_jobdir
+# (r8-B2b: the target-derived Output workspace name never enters shell source;
+# sanitizeTargetSpace leaves $() and backticks alive, executor.go:532).
 params:
-  - name: jobdir
-    default: "{{Output}}/httpx-probe"
+  - name: ts_jobdir
+    default: "/opt/ts/jobs/httpx-probe"   # fallback default; the boxbroker-provision
+    # hook export OVERRIDES this with the broker-issued path at runtime
+    # (params and exports share the variable map; the later export wins)
   - name: TS_RUN_ID
     generator: uuid()
   - name: TS_LANE
@@ -36,16 +42,25 @@ params:
   - name: TS_BUDGET
     default: "2000,52428800"
 
-# --- hooks: box broker provisions the lane BEFORE, tears down AFTER (ADR 0011 seam)
+# --- hooks: box broker provisions the lane BEFORE, tears down AFTER.
+# r8-B1: hooks are type: function — HOST-SIDE steps that never enter the
+# box (bash-stub hooks would run inside the untrusted image BEFORE the
+# lane exists). L3 seam: the .NET desk daemon over the 0700 unix socket
+# (ADR 0011 pattern) — our Go stays zero (D7). Provision issues the
+# broker-owned jobdir + verdict dirs and exports ts_jobdir (a trusted
+# broker value; the in-box step_runner_config blocks reference it via
+# {{ts_jobdir}}, which upstream fills there).
 hooks:
   pre_scan_steps:
     - name: boxbroker-provision
-      type: bash
-      command: '/opt/ts/boxbroker provision httpx-probe'   # stub (L3): .NET desk daemon over the 0700 unix socket
+      type: function
+      function: 'boxbroker_provision("httpx-probe")'   # stub (L3): .NET desk daemon over the 0700 unix socket
+      exports:
+        ts_jobdir: "/opt/ts/jobs/httpx-probe"   # stub (L3): broker-issued absolute jobdir (host path)
   post_scan_steps:
     - name: boxbroker-teardown
-      type: bash
-      command: '/opt/ts/boxbroker teardown httpx-probe'   # stub (L3)
+      type: function
+      function: 'boxbroker_teardown("httpx-probe")'   # stub (L3)
 
 # --- steps
 steps:
@@ -58,55 +73,87 @@ steps:
       slotctl_status: "ok"   # literal fallback; the real function exports the verdict
 
   # heartbeat: proxy-activity, stall_after 90s (90s)
+  # r8-B1/B2b: ALL templated values live in step_runner_config (they fill
+  # there); the command line carries no template at all — in-box paths are
+  # the fixed container paths, and the broker's host jobdir arrives only as
+  # the TS_JOBDIR env value below. (No extra_args: upstream RunnerConfig has
+  # no such field and unknown YAML keys are silently dropped by the non-strict
+  # unmarshal — the broker injects its flags at provision time, L3.)
   - name: httpx-probe-run
-    type: bash
+    type: remote-bash
+    step_runner: docker
     log: "Running module via the lane proxy (targets from the ro /job/in file)"
     pre_condition: '"{{slotctl_status}}" == "ok"'
     timeout: 900
+    step_runner_config:
+      image: registry.local/ts/httpx@sha256:PENDING-L3
+      network: lane-net-{{TS_RUN_ID}}   # per-run lane network (provisioned by the box broker)
+      env:
+        TS_LANE: "{{TS_LANE}}"        # the ONLY egress (mitmproxy lane)
+        TS_RUN_ID: "{{TS_RUN_ID}}"
+        TS_JOBDIR: "{{ts_jobdir}}"    # broker-set absolute path (provision export), never an Output-derived template
+        TS_BUDGET: "{{TS_BUDGET}}"      # proxy-side token bucket: 2000,52428800
+      volumes:
+        - "{{ts_jobdir}}/in:/job/in:ro"
+        - "{{ts_jobdir}}/out:/job/out:rw"   # the box's only writable path
+      workdir: /job/out
     command: '/opt/ts/run-module httpx-probe'   # fixed entrypoint; reads its target list from /job/in
     exports:
       module_exit_code: "0"   # stub (L3): wired to the run-module exit code
 
-  # block signals refine routing; exit codes decide it (contract.md §1)
+  # block signals refine routing; exit codes decide it (contract.md §1).
+  # The grep runs IN-BOX (docker step_runner_config) and reads the
+  # box-produced log at the CONTAINER path /job/out/runner.log (r8: the old
+  # host-side path never existed inside the box, and || true hid the miss).
+  # Matching signal lines go to this step's stdout; upstream writes that
+  # captured stdout HOST-SIDE to std_file below, sealing it into the
+  # broker-owned verdict dir (/job/verdict is that dir's container-side
+  # name; the module boxes are NEVER given this mount, so a box cannot
+  # plant a symlink or FIFO on the verdict path). The out mount here is
+  # READ-ONLY and the step has no lane network — least privilege.
   - name: block-signal-classifier
-    type: bash
-    log: "Scanning run output for 'signal: block class=...' lines"
-    command: 'grep -c "signal: block class=" "{{jobdir}}/out/runner.log" || true'
-    exports:
-      block_class_raw: "none"   # stub (L3): RAW verdict from the signal lines (untrusted)
-
-  # taxonomy guard (fix-round-6, review r7): the RAW class value comes from
-  # module stdout, i.e. untrusted output, and must never enter shell or JS
-  # source text (upstream fills templates BEFORE executing the step, so a
-  # raw value inside a JS/bash string is code execution — the r7 blocker).
-  # It travels ONLY as an env value: docker --env assigns the string
-  # literally and no shell parsing touches it; the bash case below matches
-  # it against the fixed taxonomy as data (anything else -> "unknown").
-  # The step is remote-bash because the plain bash executor ignores
-  # step_runner_config (upstream bash_executor reads only command fields);
-  # remote-bash is the documented per-step env channel (HACKING.md).
-  # The verdict is written to the rw out dir and re-read by the export, so
-  # everything downstream (the log_info lines, the park echo) sees ONLY the
-  # normalized enum — never the raw value.
-  - name: classify-block
     type: remote-bash
     step_runner: docker
+    timeout: 60   # r8 nit: bounded, so a planted FIFO cannot hang the run
     step_runner_config:
       image: registry.local/ts/httpx@sha256:PENDING-L3
-      network: lane-net-{{TS_RUN_ID}}
       volumes:
-        - "{{jobdir}}/in:/job/in:ro"
-        - "{{jobdir}}/out:/job/out:rw"
+        - "{{ts_jobdir}}/out:/job/out:ro"
       workdir: /job/out
-      env:
-        TS_BLOCK_RAW: "{{block_class_raw}}"   # untrusted; env-delivered ONLY
-    command: |
-      case "$TS_BLOCK_RAW" in
-        transport|geo|hard_403|rate_limit|js_challenge|captcha|poisoning|shadow_ban|auth_wall) printf '%s\n' "$TS_BLOCK_RAW" > /job/out/ts_block_class ;;
-        *) printf 'unknown\n' > /job/out/ts_block_class ;;
-      esac
+    command: 'grep -h "signal: block class=" /job/out/runner.log || true'
+    std_file: "{{ts_jobdir}}/verdict/raw-signal.txt"   # sealed HOST-side by the orchestrator
+
+  # verdict normalization (r8-B2a/B2b): a HOST-side function step — it never
+  # enters the box. It reads ONLY the sealed raw-signal artifact (written by
+  # the orchestrator from the in-box classifier's captured stdout) under the
+  # broker-owned verdict dir, a path the box cannot influence. The raw
+  # stdout value is handled purely as DATA inside the JS runtime: one regex
+  # extraction of class=<token>, exact membership against the fixed taxonomy,
+  # anything else -> "unknown" — it never enters shell or JS source text.
+  # No verdict file is written anywhere the box can reach: the normalized
+  # enum travels only in the orchestrator's export variable ({{block_class}}).
+  - name: classify-block
+    type: function
+    timeout: 60   # r8 nit: bounded (the box cannot plant a FIFO here, belt and braces)
+    log: "Normalizing block verdict host-side from the sealed raw-signal artifact"
+    function: 'log_info("classify-block: verdict normalization over the sealed artifact (host-side)")'
     exports:
-      block_class: 'trim(read_file("{{jobdir}}/out/ts_block_class"))'
+      block_class: |-
+        (function () {
+          var path = "{{ts_jobdir}}/verdict/raw-signal.txt";
+          var raw = file_exists(path) ? trim(String(read_file(path))) : "";
+          var m = raw.match(/class=([a-z0-9_]+)/);
+          var cs = ["transport", "geo", "hard_403", "rate_limit", "js_challenge",
+                  "captcha", "poisoning", "shadow_ban", "auth_wall"];
+          var verdict = "unknown";
+          if (m) {
+            for (var i = 0; i < cs.length; i++) {
+              if (m[1] === cs[i]) { verdict = cs[i]; break; }
+            }
+          }
+          log_info("block verdict (host-normalized): " + verdict);
+          return verdict;
+        })()
 
   # decision routing: the module exit-code map -> goto/_end (upstream switch/case schema)
   # L3 seam (not wired yet): when module_exit_code is wired to a real
@@ -135,10 +182,23 @@ steps:
   # goto: upstream goto has no loop guard, so retry<->park gotos could loop forever.
   # A second exit 3 parks the visit — max 2 attempts total, then stop.
   - name: run_retry_1
-    type: bash
+    type: remote-bash
+    step_runner: docker
     log: "Transient failure — attempt 2 of 2 (unrolled retry, no loop)"
     pre_condition: '"{{slotctl_status}}" == "ok"'
     timeout: 900
+    step_runner_config:
+      image: registry.local/ts/httpx@sha256:PENDING-L3
+      network: lane-net-{{TS_RUN_ID}}   # per-run lane network (provisioned by the box broker)
+      env:
+        TS_LANE: "{{TS_LANE}}"        # the ONLY egress (mitmproxy lane)
+        TS_RUN_ID: "{{TS_RUN_ID}}"
+        TS_JOBDIR: "{{ts_jobdir}}"    # broker-set absolute path (provision export), never an Output-derived template
+        TS_BUDGET: "{{TS_BUDGET}}"      # proxy-side token bucket: 2000,52428800
+      volumes:
+        - "{{ts_jobdir}}/in:/job/in:ro"
+        - "{{ts_jobdir}}/out:/job/out:rw"   # the box's only writable path
+      workdir: /job/out
     command: '/opt/ts/run-module httpx-probe'   # fixed entrypoint; reads its target list from /job/in
     exports:
       module_exit_code: "0"   # stub (L3): wired to the run-module exit code
@@ -166,10 +226,10 @@ steps:
   - name: park-blocked
     type: bash
     log: "Parking visit after block/budget/retry verdict"
-    # no target value in the echo; {{block_class}} is the normalized enum
-    # written by classify-block (the RAW stdout value only ever travels via
-    # env into that step, never into source text), so this line cannot carry
-    # untrusted text
+    # no target value and no jobdir in the echo; {{block_class}} is the
+    # normalized enum produced HOST-side by classify-block from the sealed
+    # raw-signal artifact (the RAW stdout value never enters any source
+    # text), so this line cannot carry untrusted text
     command: 'echo "park: run={{TS_RUN_ID}} class={{block_class}}"'
 
 # --- probe (canary) summary — enforced by the probe path, not this wiring

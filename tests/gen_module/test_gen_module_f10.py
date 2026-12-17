@@ -99,45 +99,63 @@ def test_inline_duplicate_egress_key_rejected(tmp_path):
 
 def test_block_class_whitelist_guard_in_golden():
     gen = GOLDEN.read_text(encoding="utf-8")
-    # fix-6: raw untrusted value travels via env only, never in shell/JS source
-    assert gen.count("{{block_class_raw}}") == 1
-    assert re.search(r'^        TS_BLOCK_RAW: "\{\{block_class_raw\}\}"', gen, re.M)
-    cmd = _classify_command()
-    assert "{{" not in cmd
-    assert 'case "$TS_BLOCK_RAW" in' in cmd
-    for cls in ("captcha", "poisoning", "shadow_ban", "auth_wall", "unknown"):
-        assert cls in cmd, cls
-    # export reads only the normalized file
-    assert re.search(r"^      block_class: 'trim\(read_file\(\"\{\{jobdir\}\}/out/ts_block_class\"\)\)'$", gen, re.M)
+    # fix-7: the raw untrusted value never enters source text at all; the
+    # host-side classify-block reads ONLY the sealed artifact, treats it as data
+    # (regex-extract -> exact taxonomy membership -> else unknown).
+    assert "block_class_raw" not in gen and "TS_BLOCK_RAW" not in gen
+    step = _classify_step()
+    assert "type: function" in step and "type: bash" not in step
+    assert '/verdict/raw-signal.txt' in step
+    assert "class=([a-z0-9_]+)" in step
+    assert 'var verdict = "unknown";' in step
+    assert "m[1] === cs[i]" in step  # exact membership, no prefix/substring match
+    for cls in ("transport", "geo", "hard_403", "rate_limit", "js_challenge",
+                "captcha", "poisoning", "shadow_ban", "auth_wall"):
+        assert f'"{cls}"' in step, cls
 
 
-def _classify_command():
+def _classify_step():
     gen = GOLDEN.read_text(encoding="utf-8")
-    m = re.search(r"^  - name: classify-block\n.*?^    command: \|\n(.*?)^    exports:", gen, re.M | re.S)
-    assert m, "classify-block command missing"
-    return "".join(l[6:] if l.startswith("      ") else l for l in m.group(1).splitlines(True))
+    m = re.search(r"^  - name: classify-block\n(.*?)(?=^  # |^  - name: )", gen, re.M | re.S)
+    assert m, "classify-block step missing"
+    return m.group(1)
 
 
-def _run_classify(tmp_path, raw):
-    out = tmp_path / "out"
-    out.mkdir(exist_ok=True)
-    cmd = _classify_command().replace("/job/out", str(out))
-    env = {"PATH": os.environ["PATH"], "TS_BLOCK_RAW": raw}
-    r = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True,
-                       timeout=30, cwd=str(tmp_path))
-    return r, (out / "ts_block_class").read_text(encoding="utf-8")
+def _verdict_js(jobdir):
+    m = re.search(r"^      block_class: \|-\n(.*?)(?=^\S|^  \S|\Z)", _classify_step_raw(), re.M | re.S)
+    assert m, "block_class export missing"
+    body = "".join(l[8:] if l.startswith("        ") else l for l in m.group(1).splitlines(True))
+    return body.replace("{{ts_jobdir}}", str(jobdir))
 
 
-def test_classify_hostile_value_is_neutralised(tmp_path):
+def _classify_step_raw():
+    return "    exports:\n" + _classify_step().split("    exports:\n", 1)[1]
+
+
+def _run_verdict(binary, tmp_path, raw):
+    (tmp_path / "verdict").mkdir(exist_ok=True)
+    (tmp_path / "verdict" / "raw-signal.txt").write_text(raw, encoding="utf-8")
+    return subprocess.run([str(binary), "eval", "-e", _verdict_js(tmp_path)],
+                          capture_output=True, text=True, cwd=str(tmp_path), timeout=120)
+
+
+@needs_go
+def test_classify_hostile_value_is_neutralised(osmedeus_bin, tmp_path):
     pwned = tmp_path / "pwned"
-    hostile = 'x"); exec_cmd("echo pwned > ' + str(pwned) + '"); ("'
-    r, verdict = _run_classify(tmp_path, hostile)
-    assert r.returncode == 0, r.stderr
-    assert verdict == "unknown\n"
+    hostile = 'signal: block class=captcha"); exec_cmd("echo pwned > ' + str(pwned) + '"); ("'
+    # hostile text is data: it can at most select a legal class, never execute
+    r = _run_verdict(osmedeus_bin, tmp_path, hostile)
+    assert "block verdict (host-normalized): " in r.stdout + r.stderr, r.stdout + r.stderr
     assert not pwned.exists()
+    for raw in ("signal: block class=captcha_evil", "", "class=nonsense"):
+        r = _run_verdict(osmedeus_bin, tmp_path, raw)
+        assert "host-normalized): unknown" in r.stdout + r.stderr, r.stdout + r.stderr
+        assert not pwned.exists()
 
 
-def test_classify_legal_value_passes_through(tmp_path):
-    r, verdict = _run_classify(tmp_path, "captcha")
-    assert r.returncode == 0, r.stderr
-    assert verdict == "captcha\n"
+@needs_go
+def test_classify_legal_value_passes_through(osmedeus_bin, tmp_path):
+    r = _run_verdict(osmedeus_bin, tmp_path, "signal: block class=captcha")
+    text = r.stdout + r.stderr
+    assert r.returncode == 0, text
+    assert "host-normalized): captcha" in text, text

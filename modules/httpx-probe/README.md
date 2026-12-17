@@ -7,9 +7,10 @@ JSONL records plus content-addressed artifacts.
 
 ## What it may touch
 - Reads: `/job/in` (targets file, `targets.v1.json`, read-only mount).
-- Writes: `/job/out` only — `findings.jsonl`, `artifacts/`.
-- Network: egress-only via `TS_LANE`; no ingress listeners, no identities,
-  no exec, no browser, no raw sockets. `oob_callbacks` disabled.
+- Writes: `/job/out` only — `findings.jsonl`, `artifacts/`. The broker-owned
+  verdict dir (`/job/verdict`) is NEVER mounted into the box.
+- Network: egress-only via `TS_LANE`; no ingress, no identities, no exec,
+  no browser, no raw sockets; `oob_callbacks` disabled.
 - Budget per run: 2000 requests / 50Mi egress, 1 cpu / 512Mi mem / 128 pids,
   2Gi disk, 15m wall; heartbeat `proxy-activity`, stalled after 90s.
 
@@ -25,13 +26,15 @@ JSONL records plus content-addressed artifacts.
 | 7    | crash        | fail the visit, record, continue the flow   |
 | 8    | timeout      | fail the visit, record, continue the flow   |
 
-Block signals (stdout lines `signal: block class=<class> confidence=<0..1>
-evidence=<ref>`) are consumed by the classifier step BEFORE exit-code routing:
-signals refine routing, codes decide it.
-
-Probe (canary) runs first on synthetic fixtures baked into the image —
-max 5 fixture targets, 120s wall, asserts `http_200_ratio>0.5`,
-`artifacts_nonempty`; probe failure exits 3.
+Block signals (`signal: block class=<class> ...`) are consumed BEFORE
+exit-code routing: signals refine routing, codes decide it. The in-box
+classifier only prints matching lines; the orchestrator seals that stdout
+into the broker-owned verdict dir and a HOST-side step normalizes the class
+against the fixed taxonomy (anything outside it becomes `unknown`).
+Probe (canary) runs first on baked-in synthetic fixtures; failure exits 3.
 
 Engine wiring is GENERATED — never hand-edit `generated.module.yaml`;
 edit `contract.yaml` and run `python3 tools/gen_module.py <contract path>`.
+Per the runtime-filling law (module-contract §2): no top-level `runner_config`;
+hooks are host-side `type: function` steps; the jobdir travels only as the
+broker-set `ts_jobdir`/`TS_JOBDIR` value, never as a shell template.
