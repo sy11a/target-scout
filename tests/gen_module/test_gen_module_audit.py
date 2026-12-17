@@ -490,7 +490,9 @@ def test_pre_condition_wired_to_slotctl_function_step(good_gen):
     run = steps.split("  - name: httpx-probe-run\n", 1)[1].split("\n\n", 1)[0]
     assert "    pre_condition: '{{slotctl_status}} == \"ok\"'" in run
     assert "    timeout: 900\n" in run  # resources.wall 15m
-    assert "/opt/ts/run-module httpx-probe {{Target}}" in run
+    # fix-4: no {{Target}}; fixed entrypoint, targets come from the ro /job/in file
+    assert "    command: '/opt/ts/run-module httpx-probe'" in run
+    assert "{{Target}}" not in run
     assert '      module_exit_code: "0"' in run
 
 
@@ -717,9 +719,58 @@ def test_mounts_not_covered_by_capabilities_filesystem_rejected(tmp_path, fs):
 
 @pytest.mark.parametrize("fs", [
     FS,
-    "[r:/job/in, w:/job/out/artifacts]",  # exact artifacts dir
+    "[r:/job/in, w:/job/out, w:/job/out/artifacts]",  # emitted mount + extra child
 ])  # ancestor w:/job is now an overlap (B2) -> see test_overlap_trio
 def test_mounts_covered_by_capabilities_filesystem_accepted(tmp_path, fs):
     result, c, out = gen_in(tmp_path, sub(GOOD, FS, fs))
     assert result.returncode == 0, result.stderr
     assert out.exists()
+
+
+# ---------------------------------------------------------------------------
+# fix-4 pins: emitted rw mount validated, null version, no {{Target}}, gatekit
+# ---------------------------------------------------------------------------
+
+def test_version_null_rejected(tmp_path):
+    result, c, out = gen_in(tmp_path, sub(GOOD, "version: 1\n", "version: null\n"))
+    assert_violation(result, c)
+    assert not out.exists()
+
+
+def test_artifacts_child_only_rejected_emitted_mount_uncovered(tmp_path):
+    """The emitted rw mount is the artifacts PARENT (/job/out); w:/job/out/artifacts
+    alone does not cover it."""
+    result, c, out = gen_in(tmp_path, sub(GOOD, FS, "[r:/job/in, w:/job/out/artifacts]"))
+    assert_violation(result, c)
+    assert "/job/out" in result.stderr and "capabilities.filesystem" in result.stderr
+    assert not out.exists()
+
+
+def test_rw_mount_always_declared_on_job_out(tmp_path):
+    result, c, out = gen_in(tmp_path, sub(GOOD, FS, "[r:/job/in, w:/job/out]"))
+    assert result.returncode == 0, result.stderr
+    gen = out.read_text(encoding="utf-8")
+    assert '"{{jobdir}}/out:/job/out:rw"' in gen
+    assert gen.count(":rw") == 1
+
+
+def test_golden_and_fresh_generation_have_no_target_template(good_gen):
+    gen, _ = good_gen
+    for text in (GOLDEN.read_text(encoding="utf-8"), gen):
+        assert "{{Target}}" not in text
+        assert "{{Target}}" not in steps_section(text)
+
+
+GATEKIT = "/home/admin/Repository_v2/sy11a_gatekit/bin/gatekit"
+
+
+def test_gatekit_yaml_passes_on_golden():
+    if not os.path.exists(GATEKIT):
+        pytest.skip("gatekit binary not present")
+    r = subprocess.run([GATEKIT, "yaml"], capture_output=True, text=True,
+                       cwd=str(REPO_ROOT), timeout=120)
+    # gatekit yaml scans the whole repo (upstream fixtures carry pre-existing
+    # findings); the pin is that nothing is reported under modules/.
+    out = r.stdout + r.stderr
+    ours = [l for l in out.splitlines() if l.strip().startswith("modules/")]
+    assert ours == [], "\n".join(ours)
