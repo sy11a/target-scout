@@ -75,18 +75,45 @@ steps:
     exports:
       block_class_raw: "none"   # stub (L3): RAW verdict from the signal lines (untrusted)
 
-  # whitelist guard (fix-round-5, review r6): the raw class value comes from
-  # module stdout, i.e. untrusted output. It is mapped to the fixed taxonomy
-  # (anything else -> "unknown") BEFORE it reaches any bash/log string, so the
-  # log_info lines and the park echo cannot carry untrusted text.
-  - name: block-class-guard
-    type: function
-    log: "Normalizing the raw block class to the fixed taxonomy"
-    function: 'log_info("block class passed the whitelist guard")'
+  # taxonomy guard (fix-round-6, review r7): the RAW class value comes from
+  # module stdout, i.e. untrusted output, and must never enter shell or JS
+  # source text (upstream fills templates BEFORE executing the step, so a
+  # raw value inside a JS/bash string is code execution — the r7 blocker).
+  # It travels ONLY as an env value: docker --env assigns the string
+  # literally and no shell parsing touches it; the bash case below matches
+  # it against the fixed taxonomy as data (anything else -> "unknown").
+  # The step is remote-bash because the plain bash executor ignores
+  # step_runner_config (upstream bash_executor reads only command fields);
+  # remote-bash is the documented per-step env channel (HACKING.md).
+  # The verdict is written to the rw out dir and re-read by the export, so
+  # everything downstream (the log_info lines, the park echo) sees ONLY the
+  # normalized enum — never the raw value.
+  - name: classify-block
+    type: remote-bash
+    step_runner: docker
+    step_runner_config:
+      image: registry.local/ts/httpx@sha256:PENDING-L3
+      network: lane-net-{{TS_RUN_ID}}
+      volumes:
+        - "{{jobdir}}/in:/job/in:ro"
+        - "{{jobdir}}/out:/job/out:rw"
+      workdir: /job/out
+      env:
+        TS_BLOCK_RAW: "{{block_class_raw}}"   # untrusted; env-delivered ONLY
+    command: |
+      case "$TS_BLOCK_RAW" in
+        transport|geo|hard_403|rate_limit|js_challenge|captcha|poisoning|shadow_ban|auth_wall) printf '%s\n' "$TS_BLOCK_RAW" > /job/out/ts_block_class ;;
+        *) printf 'unknown\n' > /job/out/ts_block_class ;;
+      esac
     exports:
-      block_class: '(function (raw) { var taxonomy = ["transport", "geo", "hard_403", "rate_limit", "js_challenge", "captcha", "poisoning", "shadow_ban", "auth_wall", "unknown"]; for (var i = 0; i < taxonomy.length; i++) { if (raw === taxonomy[i]) { return raw; } } return "unknown"; })("{{block_class_raw}}")'
+      block_class: 'trim(read_file("{{jobdir}}/out/ts_block_class"))'
 
   # decision routing: the module exit-code map -> goto/_end (upstream switch/case schema)
+  # L3 seam (not wired yet): when module_exit_code is wired to a real
+  # (stdout-derived) exit code, its value must stay numeric — the log_info
+  # line embeds it into JS source, so a non-numeric value is an injection
+  # seam (route it via env or a file like classify-block does). The decision
+  # switch itself is only a string compare, never code execution.
   - name: exit-code-routing
     type: function
     log: "Routing {{ModuleName}} exit {{module_exit_code}}"
@@ -139,8 +166,10 @@ steps:
   - name: park-blocked
     type: bash
     log: "Parking visit after block/budget/retry verdict"
-    # no target value in the echo; {{block_class}} is whitelist-guarded to the
-    # taxonomy by block-class-guard, so this line cannot carry untrusted text
+    # no target value in the echo; {{block_class}} is the normalized enum
+    # written by classify-block (the RAW stdout value only ever travels via
+    # env into that step, never into source text), so this line cannot carry
+    # untrusted text
     command: 'echo "park: run={{TS_RUN_ID}} class={{block_class}}"'
 
 # --- probe (canary) summary — enforced by the probe path, not this wiring

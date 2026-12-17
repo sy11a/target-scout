@@ -77,9 +77,11 @@ MAX_WALL_SECONDS = 24 * 3600   # any wall budget <= 24h
 MAX_PIDS = 512
 MAX_EGRESS_REQS = 100000
 
-# fix-round-5 (review r6): the block-class taxonomy. The raw class value scraped
-# from module stdout is untrusted; it may only reach a bash/log string after this
-# whitelist guard has mapped everything else to "unknown".
+# fix-round-5 (review r6), reworked round 6 (review r7): the block-class taxonomy.
+# The raw class value scraped from module stdout is untrusted; it travels ONLY as
+# an env value into the classify-block step (never inside shell/JS source text),
+# and the bash case maps everything outside this list to "unknown" before the
+# value can reach any bash/log string downstream.
 BLOCK_CLASS_TAXONOMY = [
     "transport", "geo", "hard_403", "rate_limit", "js_challenge",
     "captcha", "poisoning", "shadow_ban", "auth_wall", "unknown",
@@ -673,22 +675,42 @@ def _dq(text: str) -> str:
     return text.replace("\\", "\\\\").replace('"', '\\"')
 
 
-def _block_class_guard_expr() -> str:
-    """Inline JS whitelist guard over the raw class value (block_class_raw).
+# fix-round-6 (review r7): name of the file the classify step writes its verdict
+# into (inside the rw /job/out dir). The export then re-reads it, so the raw
+# value never needs to enter any template-filled source text.
+BLOCK_CLASS_VERDICT_FILE = "ts_block_class"
 
-    The expression is evaluated by the export path (dispatcher renders the
-    template, then runs the JS): any value outside BLOCK_CLASS_TAXONOMY becomes
-    "unknown", so the exported {{block_class}} can never carry untrusted text.
-    Built from the taxonomy constant so generator and wiring cannot drift.
+
+def _block_class_pattern() -> str:
+    """The case alternatives, built from the taxonomy constant (no 'unknown')."""
+    return "|".join(v for v in BLOCK_CLASS_TAXONOMY if v != "unknown")
+
+
+def _block_class_case_command(out_mount: str) -> str:
+    """Bash whitelist guard over the raw class value (env-delivered).
+
+    fix-round-6 (review r7): the previous round emitted the raw value into a JS
+    expression — `(function (raw){...})("{{block_class_raw}}")` — and upstream
+    fills templates BEFORE running the string as JS (dispatcher.go:206-217), so
+    a hostile stdout value could break out of the JS string and call
+    exec_cmd/bash on the orchestrator. The 7th injection.
+
+    Here the raw value travels ONLY through the env (docker --env assigns the
+    string literally as one argv element; no shell parsing touches it), and the
+    case compares it against the fixed taxonomy as DATA:
+      - a taxonomy match prints the matched value verbatim (still the enum),
+      - anything else (quotes, semicolons, newlines, metacharacters) falls to
+        the default branch and becomes "unknown".
+    The raw value never enters shell or JS source text. Built from the taxonomy
+    constant so generator and wiring cannot drift.
     """
-    taxonomy = ", ".join(f'"{v}"' for v in BLOCK_CLASS_TAXONOMY)
     return (
-        "(function (raw) { "
-        f"var taxonomy = [{taxonomy}]; "
-        "for (var i = 0; i < taxonomy.length; i++) { "
-        "if (raw === taxonomy[i]) { return raw; } } "
-        'return "unknown"; '
-        '})("{{block_class_raw}}")'
+        'case "$TS_BLOCK_RAW" in\n'
+        f"  {_block_class_pattern()}) printf '%s\\n' \"$TS_BLOCK_RAW\" "
+        f"> {out_mount}/{BLOCK_CLASS_VERDICT_FILE} ;;\n"
+        "  *) printf 'unknown\\n' "
+        f"> {out_mount}/{BLOCK_CLASS_VERDICT_FILE} ;;\n"
+        "esac\n"
     )
 
 
@@ -794,18 +816,43 @@ def render_wiring(c: dict) -> str:
     add("    exports:")
     add('      block_class_raw: "none"   # stub (L3): RAW verdict from the signal lines (untrusted)')
     add("")
-    add("  # whitelist guard (fix-round-5, review r6): the raw class value comes from")
-    add("  # module stdout, i.e. untrusted output. It is mapped to the fixed taxonomy")
-    add("  # (anything else -> \"unknown\") BEFORE it reaches any bash/log string, so the")
-    add("  # log_info lines and the park echo cannot carry untrusted text.")
-    add("  - name: block-class-guard")
-    add("    type: function")
-    add('    log: "Normalizing the raw block class to the fixed taxonomy"')
-    add('    function: \'log_info("block class passed the whitelist guard")\'')
+    add("  # taxonomy guard (fix-round-6, review r7): the RAW class value comes from")
+    add("  # module stdout, i.e. untrusted output, and must never enter shell or JS")
+    add("  # source text (upstream fills templates BEFORE executing the step, so a")
+    add("  # raw value inside a JS/bash string is code execution — the r7 blocker).")
+    add("  # It travels ONLY as an env value: docker --env assigns the string")
+    add("  # literally and no shell parsing touches it; the bash case below matches")
+    add("  # it against the fixed taxonomy as data (anything else -> \"unknown\").")
+    add("  # The step is remote-bash because the plain bash executor ignores")
+    add("  # step_runner_config (upstream bash_executor reads only command fields);")
+    add("  # remote-bash is the documented per-step env channel (HACKING.md).")
+    add("  # The verdict is written to the rw out dir and re-read by the export, so")
+    add("  # everything downstream (the log_info lines, the park echo) sees ONLY the")
+    add("  # normalized enum — never the raw value.")
+    add("  - name: classify-block")
+    add("    type: remote-bash")
+    add("    step_runner: docker")
+    add("    step_runner_config:")
+    add(f"      image: {image}")
+    add(f"      network: lane-net-{{{{TS_RUN_ID}}}}")
+    add("      volumes:")
+    add(f'        - "{{{{jobdir}}}}/in:{_dq(in_mount)}:ro"')
+    add(f'        - "{{{{jobdir}}}}/out:{_dq(out_mount)}:rw"')
+    add("      workdir: " + out_mount)
+    add("      env:")
+    add('        TS_BLOCK_RAW: "{{block_class_raw}}"   # untrusted; env-delivered ONLY')
+    add("    command: |")
+    for cmd_line in _block_class_case_command(out_mount).splitlines():
+        add("      " + cmd_line)
     add("    exports:")
-    add(f"      block_class: '{_block_class_guard_expr()}'")
+    add(f"      block_class: 'trim(read_file(\"{{{{jobdir}}}}/out/{BLOCK_CLASS_VERDICT_FILE}\"))'")
     add("")
     add("  # decision routing: the module exit-code map -> goto/_end (upstream switch/case schema)")
+    add("  # L3 seam (not wired yet): when module_exit_code is wired to a real")
+    add("  # (stdout-derived) exit code, its value must stay numeric — the log_info")
+    add("  # line embeds it into JS source, so a non-numeric value is an injection")
+    add("  # seam (route it via env or a file like classify-block does). The decision")
+    add("  # switch itself is only a string compare, never code execution.")
     add("  - name: exit-code-routing")
     add("    type: function")
     add('    log: "Routing {{ModuleName}} exit {{module_exit_code}}"')
@@ -858,8 +905,10 @@ def render_wiring(c: dict) -> str:
     add("  - name: park-blocked")
     add("    type: bash")
     add('    log: "Parking visit after block/budget/retry verdict"')
-    add('    # no target value in the echo; {{block_class}} is whitelist-guarded to the')
-    add("    # taxonomy by block-class-guard, so this line cannot carry untrusted text")
+    add('    # no target value in the echo; {{block_class}} is the normalized enum')
+    add("    # written by classify-block (the RAW stdout value only ever travels via")
+    add("    # env into that step, never into source text), so this line cannot carry")
+    add("    # untrusted text")
     add("    command: 'echo \"park: run={{TS_RUN_ID}} class={{block_class}}\"'")
     add("")
     add("# --- probe (canary) summary — enforced by the probe path, not this wiring")
