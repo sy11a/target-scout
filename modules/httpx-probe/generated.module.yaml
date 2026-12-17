@@ -24,10 +24,9 @@ runner_config:
   workdir: /job/out
 
 # --- parameters (every template variable above is defined here)
+# No Target param: targets arrive via the ro /job/in file, never as a
+# template argument (a target value pasted into a shell line is injection).
 params:
-  - name: Target
-    type: string
-    required: true
   - name: jobdir
     default: "{{Output}}/httpx-probe"
   - name: TS_RUN_ID
@@ -61,10 +60,10 @@ steps:
   # heartbeat: proxy-activity, stall_after 90s (90s)
   - name: httpx-probe-run
     type: bash
-    log: "Probing {{Target}} through the lane proxy"
+    log: "Running module via the lane proxy (targets from the ro /job/in file)"
     pre_condition: '{{slotctl_status}} == "ok"'
     timeout: 900
-    command: '/opt/ts/run-module httpx-probe {{Target}}'   # fixed entrypoint in the image
+    command: '/opt/ts/run-module httpx-probe'   # fixed entrypoint; reads its target list from /job/in
     exports:
       module_exit_code: "0"   # stub (L3): wired to the run-module exit code
 
@@ -102,7 +101,7 @@ steps:
     log: "Transient failure — attempt 2 of 2 (unrolled retry, no loop)"
     pre_condition: '{{slotctl_status}} == "ok"'
     timeout: 900
-    command: '/opt/ts/run-module httpx-probe {{Target}}'   # fixed entrypoint in the image
+    command: '/opt/ts/run-module httpx-probe'   # fixed entrypoint; reads its target list from /job/in
     exports:
       module_exit_code: "0"   # stub (L3): wired to the run-module exit code
 
@@ -129,7 +128,8 @@ steps:
   - name: park-blocked
     type: bash
     log: "Parking visit after block/budget/retry verdict"
-    command: 'echo "park: {{Target}} class={{block_class}}"'
+    # no target value in the echo: template values are not pasted into shell lines
+    command: 'echo "park: run={{TS_RUN_ID}} class={{block_class}}"'
 
 # --- probe (canary) summary — enforced by the probe path, not this wiring
 # probe: max_targets 5, wall 120s (120s),

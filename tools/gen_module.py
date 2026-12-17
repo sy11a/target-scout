@@ -365,7 +365,9 @@ def validate_contract(doc, contract_path: str) -> dict:
     if _check_type(doc.get("id"), "string", "id", errs):
         if not KEBAB_RE.fullmatch(doc["id"]):
             errs.append("id must be kebab-case ([a-z0-9-])")
-    if doc.get("version") is not None and not _check_type(doc.get("version"), "int", "version", errs):
+    # fix-round-4: no None shortcut — `version: null`/`~` is not a contract
+    # revision (None = missing required), it must never render as "contract vNone".
+    if not _check_type(doc.get("version"), "int", "version", errs):
         pass
     elif isinstance(doc.get("version"), int) and doc["version"] < 1:
         errs.append("version must be >= 1")
@@ -517,11 +519,15 @@ def validate_contract(doc, contract_path: str) -> dict:
         if isinstance(out_map, dict) and isinstance(out_map.get("artifacts"), str):
             out_val = out_map["artifacts"]
             out_path = out_val[:-1] if out_val.endswith("/") else out_val
-            if not _fs_covers(fs_entries, "w", out_path):
+            # fix-round-4: check the EMITTED mount path — render_wiring mounts the
+            # artifacts PARENT rw (`{{jobdir}}/out:/job/out:rw`), so the parent (not
+            # the artifacts dir) is what capabilities.filesystem must declare.
+            out_mount = posixpath.dirname(out_path)
+            if not _fs_covers(fs_entries, "w", out_mount):
                 errs.append(
-                    f"contract.output.artifacts: {out_path} is not covered by "
-                    "capabilities.filesystem (need a declared w:"
-                    f"{out_path} or an ancestor w: directory)")
+                    f"contract.output.artifacts: the emitted rw mount {out_mount} "
+                    "is not covered by capabilities.filesystem (need a declared "
+                    f"w:{out_mount} or an ancestor w: directory)")
 
         # Cross-check (fix-round-3): the read-only and read-write mount trees
         # must be disjoint. The output volume is mounted rw at the artifacts
@@ -646,10 +652,9 @@ def render_wiring(c: dict) -> str:
     add("  workdir: " + out_mount)
     add("")
     add("# --- parameters (every template variable above is defined here)")
+    add("# No Target param: targets arrive via the ro /job/in file, never as a")
+    add("# template argument (a target value pasted into a shell line is injection).")
     add("params:")
-    add("  - name: Target")
-    add("    type: string")
-    add("    required: true")
     add(f"  - name: jobdir")
     add('    default: "{{Output}}/' + module_id + '"')
     add("  - name: TS_RUN_ID")
@@ -683,10 +688,10 @@ def render_wiring(c: dict) -> str:
     add(f"  # heartbeat: {c['contract']['heartbeat']['kind']}, stall_after {c['contract']['heartbeat']['stall_after']} ({stall}s)")
     add("  - name: " + module_id + "-run")
     add("    type: bash")
-    add('    log: "Probing {{Target}} through the lane proxy"')
+    add('    log: "Running module via the lane proxy (targets from the ro /job/in file)"')
     add('    pre_condition: \'{{slotctl_status}} == "ok"\'')
     add(f"    timeout: {wall_seconds}")
-    add(f"    command: '/opt/ts/run-module {module_id} {{{{Target}}}}'   # fixed entrypoint in the image")
+    add(f"    command: '/opt/ts/run-module {module_id}'   # fixed entrypoint; reads its target list from /job/in")
     add("    exports:")
     add('      module_exit_code: "0"   # stub (L3): wired to the run-module exit code')
     add("")
@@ -724,7 +729,7 @@ def render_wiring(c: dict) -> str:
     add('    log: "Transient failure — attempt 2 of 2 (unrolled retry, no loop)"')
     add("    pre_condition: '{{slotctl_status}} == \"ok\"'")
     add(f"    timeout: {wall_seconds}")
-    add(f"    command: '/opt/ts/run-module {module_id} {{{{Target}}}}'   # fixed entrypoint in the image")
+    add(f"    command: '/opt/ts/run-module {module_id}'   # fixed entrypoint; reads its target list from /job/in")
     add("    exports:")
     add('      module_exit_code: "0"   # stub (L3): wired to the run-module exit code')
     add("")
@@ -751,7 +756,8 @@ def render_wiring(c: dict) -> str:
     add("  - name: park-blocked")
     add("    type: bash")
     add('    log: "Parking visit after block/budget/retry verdict"')
-    add("    command: 'echo \"park: {{Target}} class={{block_class}}\"'")
+    add('    # no target value in the echo: template values are not pasted into shell lines')
+    add("    command: 'echo \"park: run={{TS_RUN_ID}} class={{block_class}}\"'")
     add("")
     add("# --- probe (canary) summary — enforced by the probe path, not this wiring")
     add(f"# probe: max_targets {c['probe']['max_targets']}, wall {c['probe']['wall']} ({probe_wall}s),")
