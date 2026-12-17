@@ -14,18 +14,18 @@ from pathlib import Path
 
 import pytest
 
-from conftest import CONTRACT, GOLDEN, REPO_ROOT, run_gen
+from conftest import CONTRACT, GOLDEN, REPO_ROOT, copy_contract, copy_golden, run_gen
 
 
 # ---------------------------------------------------------------------------
 # 1. good contract -> success + key structures
 # ---------------------------------------------------------------------------
 
-def test_generation_succeeds_and_structures_present():
-    result = run_gen(CONTRACT)
+def test_generation_succeeds_and_structures_present(repo_copy):
+    result = run_gen(copy_contract(repo_copy))
     assert result.returncode == 0, result.stderr
 
-    generated = GOLDEN.read_text(encoding="utf-8")
+    generated = copy_golden(repo_copy).read_text(encoding="utf-8")
     # hooks pre/post calling the boxbroker stubs
     assert "boxbroker-provision" in generated and "boxbroker-teardown" in generated
     assert "pre_scan_steps:" in generated and "post_scan_steps:" in generated
@@ -54,13 +54,13 @@ def test_generation_succeeds_and_structures_present():
     assert "runner: docker" in generated and "runner_config:" in generated
 
 
-def test_pending_digest_emits_todo_comment_and_exit_zero():
-    result = run_gen(CONTRACT)
+def test_pending_digest_emits_todo_comment_and_exit_zero(repo_copy):
+    result = run_gen(copy_contract(repo_copy))
     assert result.returncode == 0, result.stderr
-    generated = GOLDEN.read_text(encoding="utf-8")
+    generated = copy_golden(repo_copy).read_text(encoding="utf-8")
     assert "# TODO(L3): pin digest" in generated
     # and the output is still written next to the contract
-    assert (REPO_ROOT / "modules/httpx-probe/generated.module.yaml").is_file()
+    assert copy_golden(repo_copy).is_file()
 
 
 # ---------------------------------------------------------------------------
@@ -150,20 +150,23 @@ def test_malformed_yaml_reports_exit2(scratch_contract, tmp_path):
 # 3. determinism: two runs byte-identical; golden file matches
 # ---------------------------------------------------------------------------
 
-def test_determinism_two_runs_byte_identical(tmp_path):
+def test_determinism_two_runs_byte_identical(repo_copy, tmp_path):
     import hashlib
 
-    result_a = run_gen(CONTRACT)
+    second_root = tmp_path / "repo_copy_2"
+    shutil.copytree(repo_copy, second_root)  # independent second temp copy
+    result_a = run_gen(copy_contract(repo_copy))
     assert result_a.returncode == 0, result_a.stderr
-    first = GOLDEN.read_bytes()
+    first = copy_golden(repo_copy).read_bytes()
     sha_a = hashlib.sha256(first).hexdigest()
 
-    result_b = run_gen(CONTRACT)
+    result_b = run_gen(copy_contract(second_root))
     assert result_b.returncode == 0, result_b.stderr
-    second = GOLDEN.read_bytes()
+    second = copy_golden(second_root).read_bytes()
     sha_b = hashlib.sha256(second).hexdigest()
 
     assert sha_a == sha_b, f"non-deterministic output: {sha_a} != {sha_b}"
+    assert first == GOLDEN.read_bytes(), "temp-copy output differs from committed golden"
     # no timestamps or run-varying content
     assert b"BuildTime" not in second
     assert b"20" + b"26-" not in second
@@ -203,9 +206,9 @@ def osmedeus_validate(generated: Path, tmp_path: Path):
 
 
 @pytest.mark.skipif(shutil.which("go") is None, reason="go toolchain not available")
-def test_osmedeus_workflow_validate_passes(tmp_path):
-    assert run_gen(CONTRACT).returncode == 0
-    check = osmedeus_validate(GOLDEN, tmp_path)
+def test_osmedeus_workflow_validate_passes(tmp_path, repo_copy):
+    assert run_gen(copy_contract(repo_copy)).returncode == 0
+    check = osmedeus_validate(copy_golden(repo_copy), tmp_path)
     assert check.returncode == 0, (
         f"workflow validate failed (rc={check.returncode}):\n"
         f"stdout:\n{check.stdout}\nstderr:\n{check.stderr}"

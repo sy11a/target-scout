@@ -86,7 +86,7 @@ steps:
       cases:
         "0": { goto: _end }                  # ok -> continue
         "2": { goto: _end }                  # bad_input -> fail visit, record, continue
-        "3": { goto: retry-with-backoff }    # transient -> retry (max 2)
+        "3": { goto: run_retry_1 }           # transient -> attempt 2 of 2 (unrolled)
         "4": { goto: _end }                  # auth_required -> identity broker queue (stub: end)
         "5": { goto: park-blocked }          # blocked -> park + classifier verdict
         "6": { goto: park-blocked }          # budget -> park
@@ -94,21 +94,42 @@ steps:
         "8": { goto: _end }                  # timeout -> fail visit
       default: { goto: _end }
 
-  - name: retry-with-backoff
+  # attempt 2 of 2: an identical run step. The retry is UNROLLED, not a backward
+  # goto: upstream goto has no loop guard, so retry<->park gotos could loop forever.
+  # A second exit 3 parks the visit — max 2 attempts total, then stop.
+  - name: run_retry_1
     type: bash
-    log: "Transient failure — retrying with backoff (max 2, enforced by the orchestrator)"
-    timeout: 930
-    command: 'sleep 30 && /opt/ts/run-module httpx-probe {{Target}}'
+    log: "Transient failure — attempt 2 of 2 (unrolled retry, no loop)"
+    pre_condition: '{{slotctl_status}} == "ok"'
+    timeout: 900
+    command: '/opt/ts/run-module httpx-probe {{Target}}'   # fixed entrypoint in the image
+    exports:
+      module_exit_code: "0"   # stub (L3): wired to the run-module exit code
 
+  # decision after the retry attempt: a second transient parks the visit (terminal)
+  - name: retry-exit-routing
+    type: function
+    log: "Routing retry exit {{module_exit_code}}"
+    function: 'log_info("retry exit={{module_exit_code}} class={{block_class}}")'
+    decision:
+      switch: "{{module_exit_code}}"
+      cases:
+        "0": { goto: _end }                  # ok -> continue
+        "2": { goto: _end }                  # bad_input -> fail visit, record, continue
+        "3": { goto: park-blocked }          # second transient -> park; NO jump back to run
+        "4": { goto: _end }                  # auth_required -> identity broker queue (stub: end)
+        "5": { goto: park-blocked }          # blocked -> park + classifier verdict
+        "6": { goto: park-blocked }          # budget -> park
+        "7": { goto: _end }                  # crash -> fail visit
+        "8": { goto: _end }                  # timeout -> fail visit
+      default: { goto: _end }
+
+  # terminal: the workflow ends here for 5/6 and for a parked second transient.
+  # No decision, no goto — park-blocked cannot loop back to any run step.
   - name: park-blocked
     type: bash
-    log: "Parking visit after block/budget verdict"
+    log: "Parking visit after block/budget/retry verdict"
     command: 'echo "park: {{Target}} class={{block_class}}"'
-    decision:
-      conditions:
-        - if: '{{block_class}} != "http_block" && {{block_class}} != "none"'
-          goto: retry-with-backoff   # soft/bot-class block -> treat as transient
-      # fall-through: hard block -> workflow ends, visit stays parked
 
 # --- probe (canary) summary — enforced by the probe path, not this wiring
 # probe: max_targets 5, wall 120s (120s),

@@ -17,6 +17,10 @@ Behavior:
     ``registry/repo@sha256:<64hex>`` and contract-declared mounts must be
     absolute container paths without ``{{`` templates or quote/space
     characters — violations are rejected, never emitted.
+  - mount-separation: the read-only tree (input mount + declared ``r:`` entries)
+    and the read-write tree (the emitted output mount + declared ``w:`` entries)
+    must not overlap — any rw path containing a ro path (or vice versa,
+    component-wise) is rejected as ``mounts: overlap``.
   - image digest still the PENDING marker: emits wiring with a
     ``# TODO(L3): pin digest`` comment and exits 0 (CI fails on PENDING once
     L3 lands).
@@ -317,6 +321,18 @@ def _canonical_dir_error(path: str) -> str | None:
     return None
 
 
+def _path_contains(outer: str, inner: str) -> bool:
+    """Component-wise prefix (same rule as the seam gate's ours-dirs check).
+
+    ``/a/b`` contains ``/a/b`` and ``/a/b/c`` but not ``/a/bc``. Paths must be
+    canonical (enforced upstream: input mount, artifacts dir, fs entries), so
+    segment comparison is exact.
+    """
+    o = [s for s in outer.split("/") if s]
+    i = [s for s in inner.split("/") if s]
+    return len(o) <= len(i) and i[: len(o)] == o
+
+
 def _fs_covers(entries: list, mode: str, mount: str) -> bool:
     """True if a declared r:/w: entry is the mount itself or an ancestor dir."""
     prefix = mode + ":"
@@ -333,7 +349,10 @@ def validate_contract(doc, contract_path: str) -> dict:
     errs: list[str] = []
 
     def err(reason):
-        errs.append(f"contract: {contract_path}: {reason}")
+        # errs entries are UNPREFIXED reasons; the print loop below applies the
+        # `contract: <path>: ` prefix exactly once. (An earlier version prefixed
+        # here too, double-prefixing every err()-sourced line.)
+        errs.append(reason)
 
     top_allowed = ["id", "version", "image", "capabilities", "risk", "resources", "contract", "probe"]
     if not isinstance(doc, dict):
@@ -380,6 +399,12 @@ def validate_contract(doc, contract_path: str) -> dict:
             for entry in caps["filesystem"]:
                 if not MOUNT_RE.fullmatch(entry):
                     errs.append(f"capabilities.filesystem entry {entry!r} must be r:/path or w:/path")
+                else:
+                    problem = _canonical_dir_error(entry[2:])
+                    if problem:
+                        errs.append(
+                            f"capabilities.filesystem entry {entry!r}: {problem} "
+                            "(the overlap check compares path components)")
         for flag in ("exec", "browser", "raw_sockets"):
             _check_type(caps.get(flag), "bool", f"capabilities.{flag}", errs)
         if _check_type(caps.get("identities"), "string", "capabilities.identities", errs):
@@ -497,6 +522,36 @@ def validate_contract(doc, contract_path: str) -> dict:
                     f"contract.output.artifacts: {out_path} is not covered by "
                     "capabilities.filesystem (need a declared w:"
                     f"{out_path} or an ancestor w: directory)")
+
+        # Cross-check (fix-round-3): the read-only and read-write mount trees
+        # must be disjoint. The output volume is mounted rw at the artifacts
+        # parent (see render_wiring), so that parent — not just the artifacts
+        # dir — participates in the check. Any rw entry containing a ro entry
+        # (or vice versa) would let the module write over its own untrusted
+        # input, or mount rw over a path the contract declared read-only.
+        ro_paths: list[tuple[str, str]] = []   # (label, path)
+        rw_paths: list[tuple[str, str]] = []
+        if isinstance(in_map, dict) and isinstance(in_map.get("mount"), str):
+            in_val = in_map["mount"]
+            if in_val.endswith(":ro"):
+                ro_paths.append((f"in:{in_val[:-3]}", in_val[:-3]))
+        if isinstance(out_map, dict) and isinstance(out_map.get("artifacts"), str):
+            out_val = out_map["artifacts"]
+            out_path = out_val[:-1] if out_val.endswith("/") else out_val
+            rw_paths.append((f"out:{posixpath.dirname(out_path)}",
+                             posixpath.dirname(out_path)))
+        for entry in fs_entries:
+            if isinstance(entry, str) and MOUNT_RE.fullmatch(entry):
+                (ro_paths if entry[0] == "r" else rw_paths).append((entry, entry[2:]))
+        seen: set[tuple[str, str]] = set()
+        for rw_label, rw_path in rw_paths:
+            for ro_label, ro_path in ro_paths:
+                if not (_path_contains(rw_path, ro_path) or _path_contains(ro_path, rw_path)):
+                    continue
+                pair = (rw_label, ro_label)
+                if pair not in seen:
+                    seen.add(pair)
+                    errs.append(f"mounts: overlap {rw_label} ⊃ {ro_label}")
 
     probe = doc.get("probe")
     if _check_type(probe, "map", "probe", errs):
@@ -653,7 +708,7 @@ def render_wiring(c: dict) -> str:
     add("      cases:")
     add('        "0": { goto: _end }                  # ok -> continue')
     add('        "2": { goto: _end }                  # bad_input -> fail visit, record, continue')
-    add('        "3": { goto: retry-with-backoff }    # transient -> retry (max 2)')
+    add('        "3": { goto: run_retry_1 }           # transient -> attempt 2 of 2 (unrolled)')
     add('        "4": { goto: _end }                  # auth_required -> identity broker queue (stub: end)')
     add('        "5": { goto: park-blocked }          # blocked -> park + classifier verdict')
     add('        "6": { goto: park-blocked }          # budget -> park')
@@ -661,21 +716,42 @@ def render_wiring(c: dict) -> str:
     add('        "8": { goto: _end }                  # timeout -> fail visit')
     add("      default: { goto: _end }")
     add("")
-    add("  - name: retry-with-backoff")
+    add("  # attempt 2 of 2: an identical run step. The retry is UNROLLED, not a backward")
+    add("  # goto: upstream goto has no loop guard, so retry<->park gotos could loop forever.")
+    add("  # A second exit 3 parks the visit — max 2 attempts total, then stop.")
+    add("  - name: run_retry_1")
     add("    type: bash")
-    add('    log: "Transient failure — retrying with backoff (max 2, enforced by the orchestrator)"')
-    add("    timeout: " + str(wall_seconds + 30))
-    add(f"    command: 'sleep 30 && /opt/ts/run-module {module_id} {{{{Target}}}}'")
+    add('    log: "Transient failure — attempt 2 of 2 (unrolled retry, no loop)"')
+    add("    pre_condition: '{{slotctl_status}} == \"ok\"'")
+    add(f"    timeout: {wall_seconds}")
+    add(f"    command: '/opt/ts/run-module {module_id} {{{{Target}}}}'   # fixed entrypoint in the image")
+    add("    exports:")
+    add('      module_exit_code: "0"   # stub (L3): wired to the run-module exit code')
     add("")
+    add("  # decision after the retry attempt: a second transient parks the visit (terminal)")
+    add("  - name: retry-exit-routing")
+    add("    type: function")
+    add('    log: "Routing retry exit {{module_exit_code}}"')
+    add("    function: 'log_info(\"retry exit={{module_exit_code}} class={{block_class}}\")'")
+    add("    decision:")
+    add(f'      switch: "{{{{module_exit_code}}}}"')
+    add("      cases:")
+    add('        "0": { goto: _end }                  # ok -> continue')
+    add('        "2": { goto: _end }                  # bad_input -> fail visit, record, continue')
+    add('        "3": { goto: park-blocked }          # second transient -> park; NO jump back to run')
+    add('        "4": { goto: _end }                  # auth_required -> identity broker queue (stub: end)')
+    add('        "5": { goto: park-blocked }          # blocked -> park + classifier verdict')
+    add('        "6": { goto: park-blocked }          # budget -> park')
+    add('        "7": { goto: _end }                  # crash -> fail visit')
+    add('        "8": { goto: _end }                  # timeout -> fail visit')
+    add("      default: { goto: _end }")
+    add("")
+    add("  # terminal: the workflow ends here for 5/6 and for a parked second transient.")
+    add("  # No decision, no goto — park-blocked cannot loop back to any run step.")
     add("  - name: park-blocked")
     add("    type: bash")
-    add('    log: "Parking visit after block/budget verdict"')
+    add('    log: "Parking visit after block/budget/retry verdict"')
     add("    command: 'echo \"park: {{Target}} class={{block_class}}\"'")
-    add("    decision:")
-    add("      conditions:")
-    add('        - if: \'{{block_class}} != "http_block" && {{block_class}} != "none"\'')
-    add("          goto: retry-with-backoff   # soft/bot-class block -> treat as transient")
-    add("      # fall-through: hard block -> workflow ends, visit stays parked")
     add("")
     add("# --- probe (canary) summary — enforced by the probe path, not this wiring")
     add(f"# probe: max_targets {c['probe']['max_targets']}, wall {c['probe']['wall']} ({probe_wall}s),")

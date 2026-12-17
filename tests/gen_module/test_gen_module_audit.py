@@ -83,6 +83,12 @@ def steps_section(text):
     return re.split(r"^steps:$", text, maxsplit=1, flags=re.M)[1]
 
 
+def code_only(text):
+    """Drop YAML comment text so prose like 'goto: upstream' is not parsed."""
+    return "\n".join(re.sub(r"\s+#.*$", "", l) for l in text.splitlines()
+                     if not l.lstrip().startswith("#"))
+
+
 @pytest.fixture(scope="module")
 def good_gen(tmp_path_factory):
     """Generate once from a scratch copy of the committed contract."""
@@ -358,6 +364,65 @@ def test_committed_golden_is_current_check_only():
     assert run_gen(CONTRACT, ["--check"]).returncode == 0
 
 
+def test_stale_golden_in_temp_copy_fails_check(repo_copy):
+    """B3 dead: the check path DOES fail on a stale golden (temp copy only)."""
+    from conftest import copy_contract, copy_golden
+    c, g = copy_contract(repo_copy), copy_golden(repo_copy)
+    assert run_gen(c, ["--check"]).returncode == 0
+    g.write_text(g.read_text(encoding="utf-8") + "# stale\n", encoding="utf-8")
+    stale = run_gen(c, ["--check"])
+    assert stale.returncode == 1 and "stale" in stale.stderr
+
+
+def test_check_does_not_rewrite_committed_golden():
+    before = GOLDEN.read_bytes()
+    run_gen(CONTRACT, ["--check"])
+    assert GOLDEN.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# fix-3 pins: overlap trio (B2) + unrolled routing (B1)
+# ---------------------------------------------------------------------------
+
+ARTIFACTS = "artifacts: /job/out/artifacts/"
+
+
+@pytest.mark.parametrize("name,mut", [
+    ("a", lambda t: sub(sub(t, ARTIFACTS, "artifacts: /job/in/artifacts/"),
+                        FS, "[r:/job/in, w:/job/in]")),
+    ("b", lambda t: sub(sub(t, ARTIFACTS, "artifacts: /job/artifacts/"),
+                        FS, "[r:/job/in, w:/job]")),
+    ("c", lambda t: sub(t, "mount: /job/in:ro", "mount: /job/out/in:ro")),
+])
+def test_overlap_trio_rejected_single_prefix(tmp_path, name, mut):
+    result, c, out = gen_in(tmp_path, mut(GOOD), name=name)
+    assert_violation(result, c)
+    assert "overlap" in result.stderr, result.stderr
+    for line in result.stderr.splitlines():
+        assert line.count("contract:") == 1, line
+    assert not out.exists()
+
+
+def _step_block(gen, name):
+    return steps_section(gen).split(f"  - name: {name}\n", 1)[1].split("\n\n", 1)[0]
+
+
+def test_routing_unrolled_no_backward_goto_park_terminal(good_gen):
+    gen, _ = good_gen
+    steps = steps_section(gen)
+    names = re.findall(r"^  - name: (\S+)$", steps, re.M)
+    assert "run_retry_1" in names
+    assert "httpx-probe-run" not in re.findall(r"goto: ([\w-]+)", code_only(steps)), "backward goto to run"
+    pos = {n: i for i, n in enumerate(names)}
+    for step in names:
+        for t in re.findall(r"goto: ([\w-]+)", code_only(_step_block(gen, step))):
+            if t != "_end":
+                assert pos[t] > pos[step], f"{step} -> {t} is not forward"
+    park = _step_block(gen, "park-blocked")
+    assert "goto" not in park and "decision" not in park
+    assert names[-1] == "park-blocked"
+
+
 # ---------------------------------------------------------------------------
 # 5. wiring shape (module-contract §2) - structural, not substring-only
 # ---------------------------------------------------------------------------
@@ -432,8 +497,11 @@ def test_pre_condition_wired_to_slotctl_function_step(good_gen):
 def test_decision_routing_covers_every_exit_code_once(good_gen):
     gen, _ = good_gen
     steps = steps_section(gen)
-    keys = re.findall(r'^\s+"(\d+)": \{', steps, re.M)
-    assert sorted(keys) == EXIT_CODES, "each §1 exit code exactly once"
+    # fix-3: two decisions (first run + unrolled retry); each covers every code once
+    for block in ("exit-code-routing", "retry-exit-routing"):
+        part = steps.split(f"  - name: {block}\n", 1)[1].split("\n\n", 1)[0]
+        keys = re.findall(r'^\s+"(\d+)": \{', part, re.M)
+        assert sorted(keys) == EXIT_CODES, f"{block}: each §1 exit code exactly once"
     routing = steps.split("  - name: exit-code-routing\n", 1)[1].split("\n\n", 1)[0]
     assert '      switch: "{{module_exit_code}}"' in routing
     assert re.search(r"^      default: \{ goto: _end \}$", routing, re.M)
@@ -441,7 +509,7 @@ def test_decision_routing_covers_every_exit_code_once(good_gen):
               for c in EXIT_CODES}
     # module-contract §1 routing table
     assert target["0"] == "_end"
-    assert target["3"] == "retry-with-backoff"
+    assert target["3"] == "run_retry_1"  # unrolled retry (fix-3); was retry-with-backoff
     assert target["5"] == target["6"] == "park-blocked"
     for c in ("2", "7", "8"):
         assert target[c] == "_end"
@@ -452,9 +520,10 @@ def test_every_goto_target_is_a_defined_step(good_gen):
     gen, _ = good_gen
     steps = steps_section(gen)
     names = set(re.findall(r"^  - name: (\S+)$", steps, re.M))
-    targets = set(re.findall(r"goto: ([\w-]+)", steps))
+    targets = set(re.findall(r"goto: ([\w-]+)", code_only(steps)))
     assert targets - {"_end"} <= names, targets - {"_end"} - names
-    assert {"retry-with-backoff", "park-blocked"} <= names
+    assert {"run_retry_1", "retry-exit-routing", "park-blocked"} <= names
+    assert "retry-with-backoff" not in names
 
 
 def test_block_signal_classifier_before_routing(good_gen):
@@ -469,7 +538,8 @@ def test_quantities_flow_from_contract(tmp_path):
     result, c, out = gen_in(tmp_path, text)
     assert result.returncode == 0, result.stderr
     gen = out.read_text(encoding="utf-8")
-    assert "    timeout: 7200\n" in gen and "    timeout: 7230\n" in gen
+    # fix-3: unrolled retry = two identical run steps, no backoff slack
+    assert gen.count("    timeout: 7200\n") == 2 and "7230" not in gen
     assert '    default: "2000,1073741824"' in gen
 
 
@@ -648,8 +718,7 @@ def test_mounts_not_covered_by_capabilities_filesystem_rejected(tmp_path, fs):
 @pytest.mark.parametrize("fs", [
     FS,
     "[r:/job/in, w:/job/out/artifacts]",  # exact artifacts dir
-    "[r:/job/in, w:/job]",                # ancestor w: directory
-])
+])  # ancestor w:/job is now an overlap (B2) -> see test_overlap_trio
 def test_mounts_covered_by_capabilities_filesystem_accepted(tmp_path, fs):
     result, c, out = gen_in(tmp_path, sub(GOOD, FS, fs))
     assert result.returncode == 0, result.stderr

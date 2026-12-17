@@ -65,3 +65,23 @@ def scratch_contract(tmp_path, good_contract_text):
         path.write_text(text, encoding="utf-8")
         return path
     return _make
+
+
+@pytest.fixture
+def repo_copy(tmp_path):
+    """Temp copy of modules/ + tools/ (B3): write-mode runs target ONLY this
+    copy, so the committed golden is never rewritten by the suite."""
+    import shutil
+    root = tmp_path / "repo_copy"
+    shutil.copytree(REPO_ROOT / "modules", root / "modules")
+    shutil.copytree(REPO_ROOT / "tools", root / "tools",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    return root
+
+
+def copy_contract(root: Path) -> Path:
+    return root / "modules" / "httpx-probe" / "contract.yaml"
+
+
+def copy_golden(root: Path) -> Path:
+    return root / "modules" / "httpx-probe" / "generated.module.yaml"
