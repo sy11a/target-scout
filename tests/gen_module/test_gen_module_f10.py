@@ -5,6 +5,7 @@ upstream's real evaluator, so an unquoted template value (ReferenceError at
 runtime) shipped. These tests close that gap.
 """
 
+import os
 import re
 import shutil
 import subprocess
@@ -98,11 +99,45 @@ def test_inline_duplicate_egress_key_rejected(tmp_path):
 
 def test_block_class_whitelist_guard_in_golden():
     gen = GOLDEN.read_text(encoding="utf-8")
-    m = re.search(r"^      block_class: '(.*)'$", gen, re.M)
-    assert m, "block_class export missing"
-    guard = m.group(1)
-    assert '"{{block_class_raw}}"' in guard
-    for cls in ("captcha", "poisoning", "shadow_ban", "auth_wall", "unknown"):
-        assert cls in guard, cls
-    # raw untrusted value appears only inside the guard
+    # fix-6: raw untrusted value travels via env only, never in shell/JS source
     assert gen.count("{{block_class_raw}}") == 1
+    assert re.search(r'^        TS_BLOCK_RAW: "\{\{block_class_raw\}\}"', gen, re.M)
+    cmd = _classify_command()
+    assert "{{" not in cmd
+    assert 'case "$TS_BLOCK_RAW" in' in cmd
+    for cls in ("captcha", "poisoning", "shadow_ban", "auth_wall", "unknown"):
+        assert cls in cmd, cls
+    # export reads only the normalized file
+    assert re.search(r"^      block_class: 'trim\(read_file\(\"\{\{jobdir\}\}/out/ts_block_class\"\)\)'$", gen, re.M)
+
+
+def _classify_command():
+    gen = GOLDEN.read_text(encoding="utf-8")
+    m = re.search(r"^  - name: classify-block\n.*?^    command: \|\n(.*?)^    exports:", gen, re.M | re.S)
+    assert m, "classify-block command missing"
+    return "".join(l[6:] if l.startswith("      ") else l for l in m.group(1).splitlines(True))
+
+
+def _run_classify(tmp_path, raw):
+    out = tmp_path / "out"
+    out.mkdir(exist_ok=True)
+    cmd = _classify_command().replace("/job/out", str(out))
+    env = {"PATH": os.environ["PATH"], "TS_BLOCK_RAW": raw}
+    r = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True,
+                       timeout=30, cwd=str(tmp_path))
+    return r, (out / "ts_block_class").read_text(encoding="utf-8")
+
+
+def test_classify_hostile_value_is_neutralised(tmp_path):
+    pwned = tmp_path / "pwned"
+    hostile = 'x"); exec_cmd("echo pwned > ' + str(pwned) + '"); ("'
+    r, verdict = _run_classify(tmp_path, hostile)
+    assert r.returncode == 0, r.stderr
+    assert verdict == "unknown\n"
+    assert not pwned.exists()
+
+
+def test_classify_legal_value_passes_through(tmp_path):
+    r, verdict = _run_classify(tmp_path, "captcha")
+    assert r.returncode == 0, r.stderr
+    assert verdict == "captcha\n"

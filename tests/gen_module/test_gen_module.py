@@ -213,4 +213,8 @@ def test_osmedeus_workflow_validate_passes(tmp_path, repo_copy):
         f"workflow validate failed (rc={check.returncode}):\n"
         f"stdout:\n{check.stdout}\nstderr:\n{check.stderr}"
     )
-    assert "passed all lint checks" in check.stdout, check.stdout
+    # fix-6: block_class_raw is consumed only via step_runner_config.env, invisible
+    # to the linter -> one known unused-variable info; no errors/warnings allowed.
+    assert "0 error(s)" in check.stdout and "0 warning(s)" in check.stdout, check.stdout
+    assert all("block_class_raw" in l for l in check.stdout.splitlines()
+               if "[unused-variable]" in l), check.stdout

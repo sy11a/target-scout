@@ -654,7 +654,11 @@ def test_validate_passes_for_scratch_regeneration(osmedeus_bin, tmp_path):
     check = subprocess.run([str(osmedeus_bin), "workflow", "validate", str(out)],
                            capture_output=True, text=True, cwd=str(tmp_path), timeout=120)
     assert check.returncode == 0, f"stdout:\n{check.stdout}\nstderr:\n{check.stderr}"
-    assert "passed all lint checks" in check.stdout, check.stdout
+    # fix-6: block_class_raw is consumed only via step_runner_config.env, invisible
+    # to the linter -> one known unused-variable info; no errors/warnings allowed.
+    assert "0 error(s)" in check.stdout and "0 warning(s)" in check.stdout, check.stdout
+    assert all("block_class_raw" in l for l in check.stdout.splitlines()
+               if "[unused-variable]" in l), check.stdout
 
 
 # ---------------------------------------------------------------------------
@@ -751,7 +755,8 @@ def test_rw_mount_always_declared_on_job_out(tmp_path):
     assert result.returncode == 0, result.stderr
     gen = out.read_text(encoding="utf-8")
     assert '"{{jobdir}}/out:/job/out:rw"' in gen
-    assert gen.count(":rw") == 1
+    # exactly one rw volume entry (comments may mention the word)
+    assert len(re.findall(r'^\s*- "[^"]*:rw"\s*$', gen, re.M)) == 1
 
 
 def test_golden_and_fresh_generation_have_no_target_template(good_gen):
