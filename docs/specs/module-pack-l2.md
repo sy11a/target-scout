@@ -35,7 +35,10 @@ regenerated: the generator writes it, the contract is the source; CI (post-v0)
 re-generates and diffs. The generated file embeds:
 - runner_config (image/network placeholder `lane-net-<run-id>`, env
   `TS_LANE/TS_RUN_ID/TS_BUDGET`, volumes `in:ro / out:rw` from contract mounts);
-- hooks pre/post calling `boxbroker.provision` / `boxbroker.teardown` bash stubs;
+- hooks pre/post calling **function steps** `boxbroker.provision` /
+  `boxbroker.teardown` (HOST-SIDE — function steps never enter the box;
+  bash-stub hooks would run inside the untrusted image, r8-B1) over the 0700
+  unix-socket seam to the .NET desk daemon — our Go stays zero (D7).
 - `pre_condition` stub wired to a `slotctl_check` function step;
 - the module's exit-code map consumed by decision routing (switch/case →
   goto/_end per upstream schema), block-signal stdout lines acknowledged by a

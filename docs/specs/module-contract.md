@@ -67,6 +67,23 @@ Rules that make the manifest binding (not documentation):
 
 ## 2. Mapping to Osmedeus constructs (what the engine runs)
 
+**Runtime-filling law (from review r8; upstream fills `{{…}}` templates ONLY
+in `step_runner_config`, never in a module's top-level `runner_config` —
+dispatcher.go:355 / runner.go:149):**
+- Every templated value (network, env, volumes) goes into the run step's
+  `step_runner_config`; the top-level `runner_config` stays literal or absent.
+- **Hooks are `type: function` steps and run HOST-SIDE** — never bash inside
+  the untrusted image (provisioning before the lane exists would run inside
+  the box). bash stubs are forbidden for hooks.
+- **Cross-boundary values travel via broker-set env, not templates**: the
+  broker provisions the jobdir and passes `TS_JOBDIR` (its own absolute path)
+  in the provisioned env — target-derived `{{Output}}` names never enter
+  shell source (`sanitizeTargetSpace` leaves `$()` and backticks alive).
+- **Verdict/exports cross the boundary on a broker-owned mount** the module
+  never gets write access to (`/job/verdict`, provisioned by the broker,
+  writable only host-side): a box cannot plant a symlink there that the
+  host-side export read would follow.
+
 ```yaml
 # engine wiring generated FROM the contract — never hand-written per module
 - name: <id>
@@ -76,17 +93,19 @@ Rules that make the manifest binding (not documentation):
   # template value MUST be quoted inside the JS comparison (unquoted renders a
   # ReferenceError at runtime — upstream eval treats the step as FAILED)
   timeout: <resources.wall>
-  runner_config:
+  step_runner_config:                              # templates live HERE (they fill)
     image: <contract.image>
     network: <lane-net-<run-id>>                   # provisioned by the box broker
     extra_args: <broker-issued flags>              # caps, netns, canary env
     env:
       TS_LANE: <mitmproxy-lane-url>                # the ONLY egress
       TS_RUN_ID: <run-id>
+      TS_JOBDIR: <broker-set absolute path>        # broker-known, not a template
       TS_BUDGET: <reqs,bytes>                      # proxy-side token bucket
     volumes:
       - <jobdir>/in:/job/in:ro
-      - <jobdir>/out:/job/out:rw                   # the only writable path
+      - <jobdir>/out:/job/out:rw                   # module-writable output
+      - <jobdir>/verdict:/job/verdict              # broker-owned; module: NO mount
   hooks:
     pre_scan_steps:  [ { type: function, function: boxbroker.provision } ]
     post_scan_steps: [ { type: function, function: boxbroker.teardown } ]
