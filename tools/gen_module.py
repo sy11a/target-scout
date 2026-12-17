@@ -70,6 +70,21 @@ OUTPUT_DIR_RE = re.compile(r"^/[A-Za-z0-9._][A-Za-z0-9._/-]*/$")
 BAD_MOUNT_CHARS_RE = re.compile(r"""[{}"\\\s]""")
 MOUNT_RE = re.compile(r"^[rw]:/.+")
 
+# fix-round-5 (review r6): quantities must be positive AND bounded — a 0/negative
+# wall renders `timeout: 0`, which upstream treats as NO timeout (step.go), and an
+# absurd wall overflows Go's duration type.
+MAX_WALL_SECONDS = 24 * 3600   # any wall budget <= 24h
+MAX_PIDS = 512
+MAX_EGRESS_REQS = 100000
+
+# fix-round-5 (review r6): the block-class taxonomy. The raw class value scraped
+# from module stdout is untrusted; it may only reach a bash/log string after this
+# whitelist guard has mapped everything else to "unknown".
+BLOCK_CLASS_TAXONOMY = [
+    "transport", "geo", "hard_403", "rate_limit", "js_challenge",
+    "captcha", "poisoning", "shadow_ban", "auth_wall", "unknown",
+]
+
 CANONICAL_EXIT_CODES = {
     "0": "ok",
     "2": "bad_input",
@@ -161,6 +176,11 @@ def _parse_inline(text: str, lineno: int, where: str):
             if not part:
                 continue
             key, _, val = _split_kv(part, lineno, where)
+            # fix-round-5 (review r6): block-style duplicate keys are rejected;
+            # inline maps must be no looser (last-one-wins would silently raise
+            # a budget: `{reqs: 2000, reqs: 999999}`).
+            if key in result:
+                raise ContractError(f"line {lineno}: duplicate key {key!r} in {where}")
             result[key] = _parse_inline(val, lineno, where) if val.strip()[:1] in ("{", "[") else _parse_scalar(val, lineno, where)
         return result
     if text.startswith("[") and text.endswith("]"):
@@ -437,16 +457,28 @@ def validate_contract(doc, contract_path: str) -> dict:
         res_allowed = ["cpu", "mem", "pids", "disk", "wall", "egress"]
         _reject_unknown_keys(res, res_allowed, "resources", errs)
         _require_keys(res, res_allowed, "resources", errs)
-        _check_type(res.get("cpu"), "int", "resources.cpu", errs)
+        if _check_type(res.get("cpu"), "int", "resources.cpu", errs):
+            _check_positive_int(res["cpu"], "resources.cpu", errs)
         for field in ("mem", "disk", "wall"):
             _check_type(res.get(field), "string", f"resources.{field}", errs)
-        _check_type(res.get("pids"), "int", "resources.pids", errs)
+        _check_duration(res.get("wall"), "resources.wall", errs)
+        if _check_type(res.get("pids"), "int", "resources.pids", errs):
+            _check_positive_int(res["pids"], "resources.pids", errs, MAX_PIDS)
         egress = res.get("egress")
         if _check_type(egress, "map", "resources.egress", errs):
             _reject_unknown_keys(egress, ["reqs", "bytes"], "resources.egress", errs)
             _require_keys(egress, ["reqs", "bytes"], "resources.egress", errs)
-            _check_type(egress.get("reqs"), "int", "resources.egress.reqs", errs)
-            _check_type(egress.get("bytes"), "string", "resources.egress.bytes", errs)
+            if _check_type(egress.get("reqs"), "int", "resources.egress.reqs", errs):
+                _check_positive_int(egress["reqs"], "resources.egress.reqs", errs, MAX_EGRESS_REQS)
+            if _check_type(egress.get("bytes"), "string", "resources.egress.bytes", errs):
+                try:
+                    egress_bytes = parse_bytes(egress["bytes"], "resources.egress.bytes")
+                except ContractError as exc:
+                    errs.append(str(exc))
+                else:
+                    if egress_bytes <= 0:
+                        errs.append(f"resources.egress.bytes: must be a positive size, "
+                                    f"got {egress['bytes']!r}")
 
     con = doc.get("contract")
     if _check_type(con, "map", "contract", errs):
@@ -502,6 +534,7 @@ def validate_contract(doc, contract_path: str) -> dict:
                         "contract.heartbeat.kind must be proxy-activity "
                         "(the only heartbeat kind in v0)")
             _check_type(hb.get("stall_after"), "string", "contract.heartbeat.stall_after", errs)
+            _check_duration(hb.get("stall_after"), "contract.heartbeat.stall_after", errs)
 
     # Cross-check (untrusted-by-default): every contract mount must be covered
     # by a declared capabilities.filesystem entry — nothing is mounted that the
@@ -564,8 +597,10 @@ def validate_contract(doc, contract_path: str) -> dict:
         probe_allowed = ["max_targets", "wall", "assert"]
         _reject_unknown_keys(probe, probe_allowed, "probe", errs)
         _require_keys(probe, probe_allowed, "probe", errs)
-        _check_type(probe.get("max_targets"), "int", "probe.max_targets", errs)
+        if _check_type(probe.get("max_targets"), "int", "probe.max_targets", errs):
+            _check_positive_int(probe["max_targets"], "probe.max_targets", errs)
         _check_type(probe.get("wall"), "string", "probe.wall", errs)
+        _check_duration(probe.get("wall"), "probe.wall", errs)
         _check_type(probe.get("assert"), "list[str]", "probe.assert", errs)
 
     if errs:
@@ -595,6 +630,40 @@ def parse_bytes(text: str, path: str) -> int:
     return int(m.group(1)) * factor
 
 
+def _check_positive_int(value, path: str, errs: list, max_value: int | None = None) -> None:
+    """fix-round-5: counts must be >= 1 and within the contract upper bound.
+
+    Callers only invoke this after the type check passed (int, not bool), so a
+    wrong type is never double-reported here."""
+    if value <= 0:
+        errs.append(f"{path}: must be a positive integer, got {value}")
+    elif max_value is not None and value > max_value:
+        errs.append(f"{path}: exceeds the upper bound of {max_value}, got {value}")
+
+
+def _check_duration(value, path: str, errs: list,
+                    max_seconds: int = MAX_WALL_SECONDS) -> None:
+    """fix-round-5: durations must parse, be positive, and be bounded.
+
+    A 0 wall renders `timeout: 0`, which upstream treats as "no timeout" (the
+    box would run unbounded); an absurd value overflows Go's duration type.
+    Unparsable values are reported with the field path (same shape the render
+    path used before this check moved into validation)."""
+    if not isinstance(value, str):
+        return  # wrong type is already reported by _check_type
+    try:
+        seconds = parse_duration_seconds(value, path)
+    except ContractError as exc:
+        errs.append(str(exc))
+        return
+    if seconds <= 0:
+        errs.append(f"{path}: must be a positive duration, got {value!r} "
+                    "(0 renders timeout: 0, which upstream treats as no timeout)")
+    elif seconds > max_seconds:
+        errs.append(f"{path}: exceeds the {max_seconds // 3600}h upper bound "
+                    f"(got {value!r} = {seconds}s)")
+
+
 # ---------------------------------------------------------------------------
 # Deterministic emitter (module-contract §2 shape)
 # ---------------------------------------------------------------------------
@@ -602,6 +671,25 @@ def parse_bytes(text: str, path: str) -> int:
 def _dq(text: str) -> str:
     """Escape for embedding inside a double-quoted YAML scalar (never raw-embed)."""
     return text.replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _block_class_guard_expr() -> str:
+    """Inline JS whitelist guard over the raw class value (block_class_raw).
+
+    The expression is evaluated by the export path (dispatcher renders the
+    template, then runs the JS): any value outside BLOCK_CLASS_TAXONOMY becomes
+    "unknown", so the exported {{block_class}} can never carry untrusted text.
+    Built from the taxonomy constant so generator and wiring cannot drift.
+    """
+    taxonomy = ", ".join(f'"{v}"' for v in BLOCK_CLASS_TAXONOMY)
+    return (
+        "(function (raw) { "
+        f"var taxonomy = [{taxonomy}]; "
+        "for (var i = 0; i < taxonomy.length; i++) { "
+        "if (raw === taxonomy[i]) { return raw; } } "
+        'return "unknown"; '
+        '})("{{block_class_raw}}")'
+    )
 
 
 def render_wiring(c: dict) -> str:
@@ -689,7 +777,10 @@ def render_wiring(c: dict) -> str:
     add("  - name: " + module_id + "-run")
     add("    type: bash")
     add('    log: "Running module via the lane proxy (targets from the ro /job/in file)"')
-    add('    pre_condition: \'{{slotctl_status}} == "ok"\'')
+    # fix-round-5 (review r6): the template VALUE is quoted inside the JS
+    # comparison — unquoted, `{{slotctl_status}}` renders to a bare identifier
+    # and eval raises ReferenceError, failing the step forever (module-contract §2).
+    add("    pre_condition: '\"{{slotctl_status}}\" == \"ok\"'")
     add(f"    timeout: {wall_seconds}")
     add(f"    command: '/opt/ts/run-module {module_id}'   # fixed entrypoint; reads its target list from /job/in")
     add("    exports:")
@@ -701,7 +792,18 @@ def render_wiring(c: dict) -> str:
     add('    log: "Scanning run output for \'signal: block class=...\' lines"')
     add("    command: 'grep -c \"signal: block class=\" \"{{jobdir}}/out/runner.log\" || true'")
     add("    exports:")
-    add('      block_class: "none"   # stub (L3): classifier verdict from the signal lines')
+    add('      block_class_raw: "none"   # stub (L3): RAW verdict from the signal lines (untrusted)')
+    add("")
+    add("  # whitelist guard (fix-round-5, review r6): the raw class value comes from")
+    add("  # module stdout, i.e. untrusted output. It is mapped to the fixed taxonomy")
+    add("  # (anything else -> \"unknown\") BEFORE it reaches any bash/log string, so the")
+    add("  # log_info lines and the park echo cannot carry untrusted text.")
+    add("  - name: block-class-guard")
+    add("    type: function")
+    add('    log: "Normalizing the raw block class to the fixed taxonomy"')
+    add('    function: \'log_info("block class passed the whitelist guard")\'')
+    add("    exports:")
+    add(f"      block_class: '{_block_class_guard_expr()}'")
     add("")
     add("  # decision routing: the module exit-code map -> goto/_end (upstream switch/case schema)")
     add("  - name: exit-code-routing")
@@ -727,7 +829,7 @@ def render_wiring(c: dict) -> str:
     add("  - name: run_retry_1")
     add("    type: bash")
     add('    log: "Transient failure — attempt 2 of 2 (unrolled retry, no loop)"')
-    add("    pre_condition: '{{slotctl_status}} == \"ok\"'")
+    add("    pre_condition: '\"{{slotctl_status}}\" == \"ok\"'")
     add(f"    timeout: {wall_seconds}")
     add(f"    command: '/opt/ts/run-module {module_id}'   # fixed entrypoint; reads its target list from /job/in")
     add("    exports:")
@@ -756,7 +858,8 @@ def render_wiring(c: dict) -> str:
     add("  - name: park-blocked")
     add("    type: bash")
     add('    log: "Parking visit after block/budget/retry verdict"')
-    add('    # no target value in the echo: template values are not pasted into shell lines')
+    add('    # no target value in the echo; {{block_class}} is whitelist-guarded to the')
+    add("    # taxonomy by block-class-guard, so this line cannot carry untrusted text")
     add("    command: 'echo \"park: run={{TS_RUN_ID}} class={{block_class}}\"'")
     add("")
     add("# --- probe (canary) summary — enforced by the probe path, not this wiring")
