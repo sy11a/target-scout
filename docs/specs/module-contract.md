@@ -72,7 +72,9 @@ Rules that make the manifest binding (not documentation):
 - name: <id>
   type: bash
   command: /opt/ts/run-module <id>                 # fixed entrypoint in the image
-  pre_condition: '{{slotctl.check(<id>)}} == "ok"'  # function step sets this var
+  pre_condition: '"{{slotctl_status}}" == "ok"'  # var set by a function step; the
+  # template value MUST be quoted inside the JS comparison (unquoted renders a
+  # ReferenceError at runtime — upstream eval treats the step as FAILED)
   timeout: <resources.wall>
   runner_config:
     image: <contract.image>
