@@ -762,8 +762,9 @@ def test_rw_mount_always_declared_on_job_out(tmp_path):
     gen = out.read_text(encoding="utf-8")
     assert '"{{ts_jobdir}}/out:/job/out:rw"' in gen
     # exactly two rw entries (run + unrolled retry, identical); the classifier
-    # mounts out read-only (comments may mention the word)
-    assert len(re.findall(r'^\s*- "[^"]*:rw"\s*$', gen, re.M)) == 2
+    # mounts out read-only; volume lines carry a trailing "# ..." comment, so
+    # match the quoted entry plus an optional comment only
+    assert len(re.findall(r'^\s*- "[^"]*:rw"\s*(#.*)?$', gen, re.M)) == 2
 
 
 def test_golden_and_fresh_generation_have_no_target_template(good_gen):
