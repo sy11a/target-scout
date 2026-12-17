@@ -131,9 +131,11 @@ each lands as its own short document with the SAME section skeleton as §1.
 
 ## 6. Agent-navigability rules (operator directive, 2026-12-17)
 
-- Every module lives at `modules/<id>/module.yaml` + `modules/<id>/README.md`
+- Every module lives at `modules/<id>/contract.yaml` + `modules/<id>/README.md`
   (≤40 lines: what it does, what it may touch, its exit codes) — an agent reads
-  README first, contract second, never has to reverse-engineer behavior.
+  README first, contract second, never has to reverse-engineer behavior. The
+  generated wiring lands beside them as `generated.module.yaml` (regenerated,
+  never hand-edited; the golden test proves regeneration determinism).
 - Contract fields are machine-checked: `gatekit` grows a `contract` check
   (post-v0 item) validating §1 structure on every diff to `modules/**` — the
   uniformity rule the CI can hold.
