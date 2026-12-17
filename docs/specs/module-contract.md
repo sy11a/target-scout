@@ -57,7 +57,9 @@ Rules that make the manifest binding (not documentation):
 - **The T1 proxy enforces `resources.egress`** (token bucket per run) and
   injects real API keys only for hosts in the module's allowlist.
 - **The orchestrator treats exit codes as the routing table**: 0 → continue;
-  3 → retry with backoff (max 2); 5/6 → park + classifier/decision routing;
+  3 (transient) → exactly ONE bounded retry (deterministic unrolled step; the
+  upstream executor has no goto loop guard, and broker-side backoff comes with
+  L3 pacing); then park. 5/6 → park + classifier/decision routing;
   4 → identity broker queue; 2/7/8 → fail the visit, record, continue the flow.
 - The **block classifier** consumes the module's structured block signals
   (stdout lines `signal: block class=<class> confidence=<0..1> evidence=<ref>`)
